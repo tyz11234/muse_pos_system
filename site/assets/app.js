@@ -42,7 +42,11 @@ async function api(path, opts = {}) {
   let data = null;
   try { data = await resp.json(); } catch (_) { /* empty body */ }
   if (resp.status === 401 && session) { logout(true); }
-  if (!resp.ok) throw new Error((data && data.detail) || ('请求失败 ' + resp.status));
+  if (!resp.ok) {
+    const error = new Error((data && data.detail) || ('请求失败 ' + resp.status));
+    error.status = resp.status;
+    throw error;
+  }
   return data;
 }
 
@@ -101,6 +105,7 @@ function logout(expired) {
     }).catch(() => { /* best effort revoke */ });
   }
   session = null;
+  pendingCheckout = null;
   if (ws) { try { ws.close(); } catch (_) { /* already closed */ } ws = null; }
   cart.clear();
   localStorage.removeItem('pos2_cart');
@@ -130,6 +135,7 @@ async function enterApp() {
     return;
   }
   restoreCart();
+  pendingCheckout = pendingRequest('checkout');
   renderPos();
   switchTab('pos');
   applyRoleUi();
@@ -152,10 +158,16 @@ function applyRoleUi() {
 async function refreshSettings() {
   try {
     const d = await api('/api/settings');
+    const wasTraining = settings.training_mode === '1';
     settings = d.settings || {};
     $('top-store').textContent = settings.store_name || '';
     $('login-store-name').textContent = settings.store_name || '收银系统 2.0';
     $('train-badge').classList.toggle('hidden', settings.training_mode !== '1');
+    if (wasTraining !== (settings.training_mode === '1')) {
+      stopAuto();
+      $('qr-full').classList.add('hidden');
+      if (!pendingCheckout && !$('checkout-modal').classList.contains('hidden')) showPayPane();
+    }
   } catch (_) { /* keep last */ }
 }
 
@@ -243,6 +255,7 @@ function renderPos() {
 }
 
 function addToCart(p) {
+  if (pendingCheckout) { openCheckout(); return; }
   const line = cart.get(p.id) || { p, qty: 0, disc: 0 };
   const want = line.qty + 1;
   if (!p._snap && typeof p.stock_qty === 'number' && want > p.stock_qty) {
@@ -269,6 +282,7 @@ function postAudit(body) {
     .catch(() => { /* audit is best-effort from the till */ });
 }
 async function editLineDiscount(entry) {
+  if (pendingCheckout) { openCheckout(); return; }
   const { p } = entry;
   const gross = Math.round(p.price_cents * entry.qty);
   const cur = Math.min(Math.max(0, entry.disc || 0), gross);
@@ -376,11 +390,13 @@ function renderCart() {
       '<span class="cprice">' + fmt(g - disc) + '</span>';
     const [minus, plus] = row.querySelectorAll('.qtybtn');
     minus.onclick = () => {
+      if (pendingCheckout) { openCheckout(); return; }
       entry.qty -= 1;
       if (entry.qty <= 0) cart.delete(p.id); else cart.set(p.id, entry);
       renderCart();
     };
     plus.onclick = () => {
+      if (pendingCheckout) { openCheckout(); return; }
       const want = entry.qty + 1;
       if (!p._snap && typeof p.stock_qty === 'number' && want > p.stock_qty) {
         if ((settings.stock_policy || 'warn') === 'block') {
@@ -405,27 +421,60 @@ function renderCart() {
   $('cart-rounding').textContent =
     (t.rounding > 0 ? '+' : '−') + fmt(Math.abs(t.rounding));
   $('cart-total').textContent = fmt(t.total);
-  $('checkout-btn').disabled = !cart.size;
+  $('checkout-btn').disabled = !cart.size && !pendingCheckout;
+  $('cart-discount').disabled = !!pendingCheckout;
 }
 
 /* ---------------- checkout ---------------- */
-let checkoutRef = null;
+let pendingCheckout = null;
+let checkoutBusy = false;
+const pendingRequests = new Map();
 
-function newCheckoutRef() {
-  checkoutRef = (window.crypto && crypto.randomUUID)
+function newRequestRef() {
+  return (window.crypto && crypto.randomUUID)
     ? crypto.randomUUID()
     : 'cr-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
-  return checkoutRef;
+}
+
+function pendingRequest(name, value) {
+  const key = 'pos2_pending:' + session.user.username + ':' + name;
+  if (value === undefined) {
+    if (pendingRequests.has(key)) return pendingRequests.get(key);
+    try { return JSON.parse(localStorage.getItem(key)); } catch (_) { return null; }
+  }
+  pendingRequests.set(key, value);
+  try {
+    if (value) localStorage.setItem(key, JSON.stringify(value));
+    else localStorage.removeItem(key);
+  } catch (_) { /* requests can still be retried in the current tab */ }
+  return value;
+}
+
+function requestRejected(error) {
+  return [400, 403, 404, 409, 422].includes(error.status);
+}
+
+function showCheckoutRetry() {
+  $('checkout-fields').classList.toggle('hidden', !!pendingCheckout);
+  $('checkout-retry').classList.toggle('hidden', !pendingCheckout);
+  $('pay-confirm').textContent = pendingCheckout ? '重试原结账' : '确认收款';
+  if (pendingCheckout) {
+    $('checkout-retry').textContent = '待确认：' +
+      METHOD_LABEL[pendingCheckout.method] + ' · ' + fmt(pendingCheckout.paid_cents) +
+      '。请先核对原结账结果，避免重复收款。';
+  }
 }
 
 function openCheckout() {
+  $('checkout-modal').classList.remove('hidden');
+  showCheckoutRetry();
+  if (pendingCheckout) return;
   // a fresh checkout starts clean: never carry the previous sale's
   // customer / phone into the next sale
   const cc = $('co-customer');
   if (cc) cc.value = '';
   const cp = $('co-phone');
   if (cp) { cp.value = ''; delete cp.dataset.auto; }
-  newCheckoutRef();
   $('pay-paid').dataset.touched = '';
   $('credit-deposit').value = '';
   depositMethod = 'CASH';
@@ -436,7 +485,6 @@ function openCheckout() {
     b.classList.toggle('active', b.dataset.method === 'CASH'));
   fillCustomerSelect();
   showPayPane();
-  $('checkout-modal').classList.remove('hidden');
   // Refresh cart prices from the server: a price changed on another
   // device (or a held order's snapshot price) must never leave the
   // client total disagreeing with what the server will charge.
@@ -453,7 +501,7 @@ function openCheckout() {
       });
       if (changed) {
         renderCart();
-        if (!$('checkout-modal').classList.contains('hidden')) {
+        if (!pendingCheckout && !$('checkout-modal').classList.contains('hidden')) {
           showPayPane();
           toast('部分商品价格已更新，已按最新价格显示');
         }
@@ -463,6 +511,7 @@ function openCheckout() {
 }
 
 function showPayPane() {
+  if (autoPayment && !paymentMatchesCheckout(autoPayment)) stopAuto();
   const t = cartTotals();
   const { total } = t;
   document.querySelectorAll('.pay-due').forEach((el) => { el.textContent = fmt(total); });
@@ -487,7 +536,11 @@ function showPayPane() {
     $('pay-qr-name').textContent = settings.store_name || '';
     const box = $('pay-qr-box');
     const payload = (settings.duitnow_qr_payload || '').trim();
-    if (total <= 0) {
+    $('qr-full-btn').disabled = settings.training_mode === '1';
+    if (settings.training_mode === '1') {
+      box.innerHTML = '';
+      $('pay-qr-note').textContent = '训练模式：无需实际付款。';
+    } else if (total <= 0) {
       box.innerHTML = '';
       $('pay-qr-note').textContent = '应付为 0，无需扫码，直接点确认收款。';
     } else if (payload && emvIsValid(payload)) {
@@ -515,8 +568,31 @@ function updateChange() {
   $('pay-change').textContent = fmt(Math.max(0, paid - total));
 }
 
-async function confirmSale(bankRef) {
-  stopAuto();
+async function confirmSale(payment) {
+  if (checkoutBusy) return;
+  checkoutBusy = true;
+  $('pay-confirm').disabled = true;
+  try {
+    await submitCheckout(payment);
+  } finally {
+    if (payment && autoPayment === payment) stopAuto();
+    checkoutBusy = false;
+    $('pay-confirm').disabled = false;
+  }
+}
+
+async function submitCheckout(payment) {
+  const signedInAs = session?.user.username;
+  if (!signedInAs) return;
+  if (pendingCheckout) {
+    await postCheckout(pendingCheckout);
+    return;
+  }
+  if (payment && (autoPayment !== payment || !paymentMatchesCheckout(payment))) {
+    stopAuto();
+    toast('应收金额或结账状态已更改，请核对到账');
+    return;
+  }
   const t = cartTotals();
   const { total } = t;
   let paid;
@@ -562,45 +638,68 @@ async function confirmSale(bankRef) {
     if (!v) { toast('已取消结账（未输入管理员 PIN）'); return; }
     adminPin = v;
   }
-  const soldItems = items.slice();
-  $('pay-confirm').disabled = true;
+  if (payment && (autoPayment !== payment || !paymentMatchesCheckout(payment))) {
+    stopAuto();
+    toast('应收金额或结账状态已更改，请核对到账');
+    return;
+  }
+  if (session?.user.username !== signedInAs) return;
+  const body = {
+    items, method: payMethod,
+    discount_cents: t.discount, paid_cents: paid,
+    bank_ref: payment?.ref_no || '',
+    bank_claimed: !!payment,
+    customer_id: customerId,
+    customer_phone: phone || undefined,
+    deposit_method: payMethod === 'CREDIT' ? depositMethod : undefined,
+    is_training: settings.training_mode === '1',
+    client_ref: newRequestRef(),
+  };
+  stopAuto(false);
+  pendingCheckout = pendingRequest('checkout', body);
+  showCheckoutRetry();
+  await postCheckout(body, adminPin);
+}
+
+async function postCheckout(body, adminPin) {
+  const signedInAs = session.user.username;
   let d;
   try {
     d = await api('/api/sales', {
       method: 'POST',
-      body: JSON.stringify({
-        items, method: payMethod,
-        discount_cents: t.discount, paid_cents: paid,
-        bank_ref: bankRef || '', customer_id: customerId,
-        customer_phone: phone || undefined,
-        deposit_method: payMethod === 'CREDIT' ? depositMethod : undefined,
-        admin_pin: adminPin || undefined,
-        // idempotency: retrying THIS checkout reuses the same ref, so a
-        // network blip after posting can never double-post the sale
-        client_ref: checkoutRef || newCheckoutRef(),
-      }),
+      body: JSON.stringify({ ...body, admin_pin: adminPin || undefined }),
     });
+    if (!d?.id) throw new Error('未收到结账结果');
   } catch (e) {
-    toast('结账失败：' + e.message);
-    $('pay-confirm').disabled = false;
+    if (session?.user.username !== signedInAs) return;
+    if (requestRejected(e)) {
+      pendingCheckout = pendingRequest('checkout', null);
+      if (body.bank_claimed) releasePayment(body.bank_ref);
+      showCheckoutRetry();
+      renderCart();
+      toast('结账失败：' + e.message);
+    } else {
+      renderCart();
+      toast('结账结果待确认，请重试原结账');
+    }
     return;
   }
+  if (session?.user.username !== signedInAs) return;
   // The sale is posted from here on. Everything below is presentation and
   // refresh — a failure there must never be reported as 结账失败.
-  pendingSale = Object.assign({}, d, { method: payMethod, paid_cents: paid });
-  checkoutRef = null;
+  pendingSale = { method: body.method, paid_cents: body.paid_cents, ...d };
+  pendingCheckout = pendingRequest('checkout', null);
   cart.clear();
   $('cart-discount').value = '0';
   $('cart-discount').dataset.audited = '0';
   $('checkout-modal').classList.add('hidden');
   renderCart();
-  $('pay-confirm').disabled = false;
   try {
     await loadCatalog();
     renderPos();
     // low-stock heads-up for what was just sold
     const lowNames = [];
-    soldItems.forEach((it) => {
+    body.items.forEach((it) => {
       const p = products.find((x) => x.id === it.product_id);
       if (!p) return;
       const gThr = parseFloat(settings.low_stock_threshold);
@@ -610,7 +709,7 @@ async function confirmSale(bankRef) {
     });
     if (lowNames.length) toast('缺货提醒 / Low stock: ' + lowNames.join('、'), 4200);
   } catch (_) { /* catalog refresh is best-effort; the sale stands */ }
-  if (payMethod === 'CASH' && d.change_cents > 0) {
+  if (pendingSale.method === 'CASH' && d.change_cents > 0) {
     $('change-lines').textContent =
       '收取 / Tendered ' + fmt(pendingSale.paid_cents) + '\n应付 / Due ' + fmt(d.total_cents);
     $('change-amt').textContent = fmt(d.change_cents);
@@ -2059,6 +2158,7 @@ function closeScan() {
 
 /* ---------------- DuitNow QR fullscreen ---------------- */
 function openQrFull() {
+  if (settings.training_mode === '1') return;
   const payload = (settings.duitnow_qr_payload || '').trim();
   const { total } = cartTotals();
   $('qr-full-shop').textContent = settings.store_name || '';
@@ -2480,7 +2580,10 @@ function init() {
     el.dataset.touched = '1';
     updateChange();
   });
-  $('pay-confirm').onclick = () => { const r = autoRef; confirmSale(r); };
+  $('pay-confirm').onclick = () => {
+    if (autoPayment && !autoPayment.claimed) { toast('正在核对到账，请稍候'); return; }
+    confirmSale(autoPayment);
+  };
   document.querySelectorAll('.modal-x').forEach((b) => b.onclick = () => {
     if (b.dataset.close === 'checkout-modal') stopAuto();
     $(b.dataset.close).classList.add('hidden');
@@ -2748,7 +2851,7 @@ let ws = null;
 let wsRetry = null;
 let handledRefs = new Set();
 let autoTimer = null;
-let autoRef = null;
+let autoPayment = null;
 let catalogReloadTimer = null;
 
 function speechTextForCents(cents) {
@@ -2852,20 +2955,22 @@ function handlePayment(p) {
   if (!$('tab-payments').classList.contains('hidden')) loadPayments();
   // Auto-settle: checkout open, exact-amount match on the DuitNow due —
   // or on a credit deposit being collected by DuitNow.
-  const modalOpen = !$('checkout-modal').classList.contains('hidden');
-  if (modalOpen && cart.size) {
-    if (payMethod === 'DUITNOW' && p.amount_cents === cartTotals().total) {
-      startAuto(p, $('pay-auto'));
-    } else if (payMethod === 'CREDIT' && depositMethod === 'DUITNOW' &&
-               creditDepositCents() > 0 &&
-               p.amount_cents === creditDepositCents()) {
-      startAuto(p, $('credit-auto'));
-    }
+  if (!autoPayment && paymentMatchesCheckout(p)) {
+    startAuto(p, $(payMethod === 'CREDIT' ? 'credit-auto' : 'pay-auto'));
   }
 }
 
+function paymentMatchesCheckout(payment) {
+  if (pendingCheckout || settings.training_mode === '1' || !cart.size ||
+      $('checkout-modal').classList.contains('hidden')) return false;
+  const due = payMethod === 'DUITNOW' ? cartTotals().total :
+    payMethod === 'CREDIT' && depositMethod === 'DUITNOW' ? creditDepositCents() : 0;
+  return due > 0 && payment.amount_cents === due;
+}
+
 async function startAuto(p, box) {
-  stopAuto();
+  const payment = { ...p, claimed: false };
+  autoPayment = payment;
   // Claim the ref on the server first: with several tills open, only the
   // first device to claim may auto-settle this arrival — the rest are
   // told it is already being handled, so one payment can never post
@@ -2875,13 +2980,27 @@ async function startAuto(p, box) {
       method: 'POST', body: JSON.stringify({ ref_no: p.ref_no }),
     });
     if (!c.claimed) {
+      if (autoPayment !== payment) return;
+      stopAuto();
       const note = $('pay-qr-note');
       if (note) note.textContent =
         '这笔到账已在其他设备处理 / Already handled on another device.';
       return;
     }
-  } catch (_) { /* claim service unreachable: fall back to local-only */ }
-  autoRef = p.ref_no;
+    if (autoPayment !== payment || !paymentMatchesCheckout(payment)) {
+      releasePayment(p.ref_no);
+      if (autoPayment === payment) stopAuto();
+      return;
+    }
+  } catch (_) {
+    if (autoPayment === payment) {
+      stopAuto();
+      releasePayment(p.ref_no);
+      toast('无法自动核对到账，请手动核实付款');
+    }
+    return;
+  }
+  payment.claimed = true;
   let remain = 5;
   box = box || $('pay-auto');
   const draw = () => {
@@ -2889,15 +3008,9 @@ async function startAuto(p, box) {
       remain + ' 秒后自动入账' +
       '<div class="rowb"><button id="auto-now">立即入账</button>' +
       '<button id="auto-no">不是这单</button></div>';
-    $('auto-now').onclick = () => { const r = autoRef; confirmSale(r); };
+    $('auto-now').onclick = () => confirmSale(payment);
     $('auto-no').onclick = () => {
-      const r = autoRef;
       stopAuto();
-      if (r) {
-        api('/api/payments/release', {
-          method: 'POST', body: JSON.stringify({ ref_no: r }),
-        }).catch(() => {});
-      }
       $('pay-qr-note').textContent = '已忽略这笔到账，请核对后再确认收款。';
     };
   };
@@ -2905,14 +3018,26 @@ async function startAuto(p, box) {
   box.classList.remove('hidden');
   autoTimer = setInterval(() => {
     remain -= 1;
-    if (remain <= 0) { const r = autoRef; confirmSale(r); return; }
+    if (remain <= 0) {
+      clearInterval(autoTimer);
+      autoTimer = null;
+      confirmSale(payment);
+      return;
+    }
     draw();
   }, 1000);
 }
 
-function stopAuto() {
+function releasePayment(ref) {
+  api('/api/payments/release', {
+    method: 'POST', body: JSON.stringify({ ref_no: ref }),
+  }).catch(() => {});
+}
+
+function stopAuto(release = true) {
   if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
-  autoRef = null;
+  if (release && autoPayment?.claimed) releasePayment(autoPayment.ref_no);
+  autoPayment = null;
   const box = $('pay-auto');
   if (box) { box.classList.add('hidden'); box.innerHTML = ''; }
   const cbox = $('credit-auto');
@@ -2969,6 +3094,7 @@ async function loadHeldCount() {
 }
 
 async function holdCart() {
+  if (pendingCheckout) { openCheckout(); return; }
   if (!cart.size) { toast('购物车是空的'); return; }
   const payload = { items: [], discount_cents: cartTotals().discount };
   cart.forEach(({ p, qty, disc }) => payload.items.push({
@@ -3030,6 +3156,7 @@ function openHeld() {
 }
 
 async function resumeHeld(h) {
+  if (pendingCheckout) { openCheckout(); return; }
   if (cart.size && !confirm('购物车已有商品，取回挂单将替换它，继续？')) return;
   let payload = (h && h.payload) || {};
   try {
@@ -3113,11 +3240,13 @@ function updateCreditDue() {
   const { raw } = cartTotals();
   const dep = creditDepositCents();
   $('credit-due').textContent = fmt(Math.max(0, raw - dep));
+  if (autoPayment && !paymentMatchesCheckout(autoPayment)) stopAuto();
   renderCreditQr();
 }
 function renderCreditQr() {
   const dep = creditDepositCents();
-  const show = payMethod === 'CREDIT' && depositMethod === 'DUITNOW' && dep > 0;
+  const show = settings.training_mode !== '1' &&
+    payMethod === 'CREDIT' && depositMethod === 'DUITNOW' && dep > 0;
   $('credit-qr').classList.toggle('hidden', !show);
   if (!show) return;
   $('credit-qr-name').textContent = settings.store_name || '';
@@ -3153,27 +3282,55 @@ async function loadCustomersPage() {
         '<span class="amt">' + fmt(due) + '</span>';
       const btn = document.createElement('button');
       btn.className = 'replay';
-      btn.textContent = '还款';
+      const requestName = 'repay:' + s.id;
+      btn.textContent = pendingRequest(requestName) ? '重试还款' : '还款';
       btn.onclick = async () => {
-        const v = await uiPrompt('还款金额 RM（欠 ' + (due / 100).toFixed(2) + '）',
-          (due / 100).toFixed(2), { inputmode: 'decimal' });
-        if (v === null) return;
-        const cents = Math.round(parseFloat(v || '0') * 100);
-        if (!cents || cents <= 0) { toast('金额不正确'); return; }
-        const m = await uiChoose('还款方式 / Repay method', [
-          { label: '现金 Cash', value: 'CASH' },
-          { label: 'DuitNow', value: 'DUITNOW' },
-          { label: '刷卡 Card', value: 'CARD' },
-        ]);
-        if (!m) return;
+        if (btn.disabled) return;
+        btn.disabled = true;
+        const signedInAs = session.user.username;
         try {
+          let body = pendingRequest(requestName);
+          if (body) {
+            if (!confirm('核对原还款 ' + fmt(body.amount_cents) + ' · ' +
+              METHOD_LABEL[body.method] + '？请勿重复收款。')) return;
+          } else {
+            const v = await uiPrompt('还款金额 RM（欠 ' + (due / 100).toFixed(2) + '）',
+              (due / 100).toFixed(2), { inputmode: 'decimal' });
+            if (v === null) return;
+            const cents = Math.round(parseFloat(v || '0') * 100);
+            if (!Number.isFinite(cents) || cents <= 0) { toast('金额不正确'); return; }
+            const method = await uiChoose('还款方式 / Repay method', [
+              { label: '现金 Cash', value: 'CASH' },
+              { label: 'DuitNow', value: 'DUITNOW' },
+              { label: '刷卡 Card', value: 'CARD' },
+            ]);
+            if (!method || session?.user.username !== signedInAs) return;
+            body = pendingRequest(requestName, {
+              amount_cents: cents, method, client_ref: newRequestRef(),
+            });
+          }
           const r = await api('/api/credit/' + s.id + '/repay', {
             method: 'POST',
-            body: JSON.stringify({ amount_cents: cents, method: m }),
+            body: JSON.stringify(body),
           });
+          if (!Number.isInteger(r?.remaining_cents)) throw new Error('未收到还款结果');
+          if (session?.user.username !== signedInAs) return;
+          pendingRequest(requestName, null);
           toast(r.remaining_cents ? '已还款，剩 ' + fmt(r.remaining_cents) : '已结清 ✅');
-          loadCustomersPage();
-        } catch (e) { toast('还款失败：' + e.message); }
+          await loadCustomersPage();
+        } catch (e) {
+          if (session?.user.username !== signedInAs) return;
+          if (requestRejected(e)) {
+            pendingRequest(requestName, null);
+            btn.textContent = '还款';
+            toast('还款失败：' + e.message);
+          } else {
+            btn.textContent = '重试还款';
+            toast('还款结果待确认，请重试原还款');
+          }
+        } finally {
+          btn.disabled = false;
+        }
       };
       row.appendChild(btn);
       box.appendChild(row);
