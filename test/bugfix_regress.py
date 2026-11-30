@@ -74,6 +74,12 @@ check("claim first device wins", c1.get("claimed") is True, c1)
 check("claim second device loses", c2.get("claimed") is False, c2)
 st, c3 = call("POST", "/api/payments/claim", S, {"ref_no": "BANKREF123"})
 check("claim on posted sale refused", c3.get("claimed") is False, c3)
+A_other = login("admin", "888888")
+st, c4 = call("POST", "/api/payments/claim", A_other, {"ref_no": "CLAIMREF9"})
+check("second session of same account cannot claim", st == 200 and c4.get("claimed") is False, c4)
+call("POST", "/api/payments/release", A_other, {"ref_no": "CLAIMREF9"})
+st, c5 = call("POST", "/api/payments/claim", S, {"ref_no": "CLAIMREF9"})
+check("second session cannot release owner's claim", st == 200 and c5.get("claimed") is False, c5)
 
 # 4. discount above RM50 needs admin PIN; audit row written server-side
 big = {"items": [{"product_id": pid, "qty": 1}], "method": "CASH",
@@ -97,6 +103,13 @@ if isinstance(pl, str):
     pl = json.loads(pl)
 items = pl.get("items") or []
 check("held stored qty is a number", items and isinstance(items[0].get("qty"), (int, float)), items)
+for method, path in (("POST", f"/api/held/{h['id']}/consume"), ("DELETE", f"/api/held/{h['id']}")):
+    st, _ = call(method, path, S)
+    check("staff cannot manage another cashier's held order via " + method, st == 404, st)
+st, own_hold = call("POST", "/api/held", S, {"payload": {"items": [
+    {"product_id": pid, "qty": 1, "price_cents": 10000}]}})
+st, consumed = call("POST", f"/api/held/{own_hold['id']}/consume", S)
+check("staff can consume own held order", st == 200 and consumed.get("item", {}).get("cashier") == "staff")
 
 # 6. credit + repay methods + dashboard/closing splits
 st, cust = call("POST", "/api/customers", A, {"name": "REG-CUST", "phone": "0123"})
@@ -109,8 +122,13 @@ csid = csale.get("id", 0)
 check("credit sale created", st == 200 and csid > 0, csale)
 st, r = call("POST", f"/api/credit/{csid}/repay", A, {"amount_cents": 4000, "method": "DUITNOW"})
 check("repay DUITNOW ok", st == 200, r)
-st, r = call("POST", f"/api/credit/{csid}/repay", A, {"amount_cents": 1000, "method": "CASH"})
+cash_repay = {"amount_cents": 1000, "method": "CASH", "client_ref": "repay-uuid-1"}
+st, r = call("POST", f"/api/credit/{csid}/repay", A, cash_repay)
 check("repay CASH ok", st == 200, r)
+st, repeated = call("POST", f"/api/credit/{csid}/repay", A, cash_repay)
+check("repay retry keeps same balance",
+      st == 200 and repeated.get("duplicate") is True
+      and repeated.get("remaining_cents") == r.get("remaining_cents") == 3000, repeated)
 st, r = call("POST", f"/api/credit/{csid}/repay", A, {"amount_cents": 100, "method": "CHEQUE"})
 check("repay bad method -> 400", st == 400, (st, r))
 import datetime
@@ -127,6 +145,17 @@ check("closing repayments_by_method split",
       rbm.get("DUITNOW") == 4000 and rbm.get("CASH") == 1000, rbm)
 st, r = call("POST", "/api/closings", A, {"business_date": "30/10/2026", "counted_cash_cents": 0})
 check("closing bad date -> 400", st == 400, (st, r))
+
+training_ref = "TRAINING-REFERENCE"
+call("POST", "/api/settings", A, {"settings": {"training_mode": "1"}})
+st, training_claim = call("POST", "/api/payments/claim", A, {"ref_no": training_ref})
+check("training mode cannot claim a bank payment",
+      st == 200 and training_claim.get("claimed") is False, training_claim)
+st, demo_sale = call("POST", "/api/sales", A, dict(b1, bank_ref=training_ref, client_ref="training-sale"))
+call("POST", "/api/settings", A, {"settings": {"training_mode": "0"}})
+st, live_claim = call("POST", "/api/payments/claim", A, {"ref_no": training_ref})
+check("training sale leaves the reference available",
+      demo_sale.get("training") is True and st == 200 and live_claim.get("claimed") is True, live_claim)
 
 # 7. staff restrictions: cost hidden + admin-only reads
 st, prods = call("GET", "/api/products", S)
@@ -152,6 +181,11 @@ check("discount audit row written server-side",
       [r.get("action") for r in tables.get("audit_logs", [])])
 st, pz = call("POST", "/api/products", A, {"name": "REG-Z-TEMP", "price_cents": 100})
 zid = pz.get("id", 0)
+restore_ref = "RESTORE-REFERENCE"
+call("POST", "/api/sales", A, dict(b1, bank_ref=restore_ref, client_ref="restore-sale"))
+pending_ref = "RESTORE-PENDING"
+st, before_restore_claim = call("POST", "/api/payments/claim", S, {"ref_no": pending_ref})
+check("found pending claim before restore", st == 200 and before_restore_claim.get("claimed") is True)
 st, rr = call("POST", "/api/admin/restore", A, {"backup": bak, "pin": "888888"})
 check("restore ok", st == 200, rr)
 st, _ = call("GET", "/api/products", A)
@@ -160,6 +194,10 @@ A2 = login("admin", "888888")
 check("re-login after restore", bool(A2))
 st, prods = call("GET", "/api/products?include_inactive=1", A2)
 check("temp product gone after restore", all(x.get("id") != zid for x in prods.get("items", [])), zid)
+st, restored_ref = call("POST", "/api/payments/claim", A2, {"ref_no": restore_ref})
+check("restore frees payments for removed sales", st == 200 and restored_ref.get("claimed") is True)
+st, restored_claim = call("POST", "/api/payments/claim", A2, {"ref_no": pending_ref})
+check("restore clears pending claims from old sessions", st == 200 and restored_claim.get("claimed") is True)
 A = A2
 
 # 10. PIN change kills that user's sessions
