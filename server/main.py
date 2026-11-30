@@ -951,6 +951,7 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
         raise HTTPException(400, "付款方式无效")
     discount = _int_or_400(body.get("discount_cents", 0), "discount_cents")
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         trow = c.execute(
             "SELECT value FROM settings WHERE key='training_mode'").fetchone()
         training = bool(trow) and trow["value"] == "1"
@@ -968,11 +969,14 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
                         "change_cents": ex["change_cents"],
                         "rounding_cents": ex["rounding_cents"],
                         "training": bool(ex["is_training"]),
+                        "method": ex["method"], "paid_cents": ex["paid_cents"],
                         "duplicate": True}
-        bank_ref = str(body.get("bank_ref", "")).strip()
-        if bank_ref and not training:
+        if "is_training" in body and body["is_training"] != training:
+            raise HTTPException(409, "训练模式已切换，请重新核对订单")
+        bank_ref = "" if training else str(body.get("bank_ref") or "").strip()
+        if bank_ref:
             dup = c.execute(
-                "SELECT id, receipt_no FROM sales WHERE bank_ref=?"
+                "SELECT id, receipt_no FROM sales WHERE TRIM(bank_ref)=?"
                 " AND is_void=0 AND is_training=0", (bank_ref,)).fetchone()
             if dup:
                 raise HTTPException(
@@ -1083,6 +1087,15 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
                 # clients that predate deposit-method selection paid
                 # deposits at the till in cash
                 deposit_method = "CASH"
+        if bank_ref:
+            claim = _active_payment_claim(c, bank_ref)
+            if claim or body.get("bank_claimed"):
+                if not claim or claim["session_key"] != _claim_session(authorization):
+                    raise HTTPException(409, "到账认领已失效，请重新核对付款")
+                due = paid if method == "CREDIT" and deposit_method == "DUITNOW" else (
+                    total if method == "DUITNOW" and paid == total else 0)
+                if due <= 0 or _bank_payment_amount(bank_ref) != due:
+                    raise HTTPException(409, "到账金额与本单应收不一致，请核对付款")
         if not training:
             prow = c.execute(
                 "SELECT value FROM settings WHERE key='stock_policy'"
@@ -1104,7 +1117,7 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
             " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (receipt_no, user["username"], body.get("customer_id"), subtotal,
              item_discounts + order_applied, total, method, paid, change,
-             str(body.get("bank_ref", "")), now_iso(), int(training),
+             bank_ref, now_iso(), int(training),
              deposit_method, cust_name, cust_phone, rounding,
              item_discounts, order_applied, client_ref),
         )
@@ -1138,11 +1151,7 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
                     (p["id"], -qty, new_qty, "sale", receipt_no, now_iso()),
                 )
         if bank_ref:
-            c.execute(
-                "INSERT INTO payment_claims(ref_no,username,created_at,sale_id)"
-                " VALUES(?,?,?,?) ON CONFLICT(ref_no) DO UPDATE SET"
-                " sale_id=excluded.sale_id",
-                (bank_ref, user["username"], now_iso(), sale_id))
+            c.execute("DELETE FROM payment_claims WHERE ref_no=?", (bank_ref,))
         if total_discount > 0:
             # the discount audit trail is written by the server from the
             # posted sale itself, so it cannot be skipped or forged by a
@@ -1158,7 +1167,8 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
     push_event({"type": "sale", "receipt_no": receipt_no})
     return {"ok": True, "id": sale_id, "receipt_no": receipt_no,
             "total_cents": total, "change_cents": change,
-            "rounding_cents": rounding, "training": training}
+            "rounding_cents": rounding, "training": training,
+            "method": method, "paid_cents": paid}
 
 
 @app.get("/api/sales")
@@ -1322,6 +1332,9 @@ async def post_settings(req: Request, authorization: str = Header(default="")):
                     " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (k, str(v)),
                 )
+        if ("training_mode" in incoming
+                and incoming["training_mode"] != old_settings.get("training_mode", "0")):
+            c.execute("DELETE FROM payment_claims")
         for k in ("duitnow_qr_payload", "training_mode", "stock_policy",
                   "discount_pin_above_cents", "low_stock_threshold"):
             if k in incoming and k in SETTING_KEYS:
@@ -1483,6 +1496,8 @@ async def admin_wipe(req: Request, authorization: str = Header(default="")):
             c.execute("DELETE FROM sale_items")
             c.execute("DELETE FROM credit_payments")
             c.execute("DELETE FROM sales")
+        if "sales" in cats or "payments" in cats:
+            c.execute("DELETE FROM payment_claims")
         if "purchases" in cats:
             c.execute("DELETE FROM purchase_items")
             c.execute("DELETE FROM purchases")
@@ -2009,19 +2024,25 @@ async def create_held(req: Request, authorization: str = Header(default="")):
 
 @app.delete("/api/held/{held_id}")
 def delete_held(held_id: int, authorization: str = Header(default="")):
-    current_user(authorization)
+    user = current_user(authorization)
     with db() as c:
-        c.execute("DELETE FROM held_orders WHERE id=?", (held_id,))
+        removed = c.execute(
+            "DELETE FROM held_orders WHERE id=? AND (cashier=? OR ?)",
+            (held_id, user["username"], user["role"] == "ADMIN"))
+        if not removed.rowcount:
+            raise HTTPException(404, "挂单不存在")
     push_event({"type": "held"})
     return {"ok": True}
 
 
 @app.post("/api/held/{held_id}/consume")
 def consume_held(held_id: int, authorization: str = Header(default="")):
-    current_user(authorization)
+    user = current_user(authorization)
     with db() as c:
-        row = c.execute("SELECT * FROM held_orders WHERE id=?",
-                        (held_id,)).fetchone()
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute(
+            "SELECT * FROM held_orders WHERE id=? AND (cashier=? OR ?)",
+            (held_id, user["username"], user["role"] == "ADMIN")).fetchone()
         if not row:
             raise HTTPException(404, "挂单不存在（可能已被其他设备取单）")
         c.execute("DELETE FROM held_orders WHERE id=?", (held_id,))
@@ -2098,20 +2119,30 @@ async def repay_credit(sale_id: int, req: Request,
     repay_method = str(body.get("method", "CASH")).upper()
     if repay_method not in ("CASH", "CARD", "DUITNOW"):
         raise HTTPException(400, "还款方式无效 / invalid repay method")
+    client_ref = str(body.get("client_ref") or "").strip()
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         sale = c.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
         if not sale or sale["method"] != "CREDIT" or sale["is_void"] \
                 or sale["is_training"]:
             raise HTTPException(404, "credit sale not found")
         due = sale["total_cents"] - sale["paid_cents"]
+        if client_ref:
+            existing = c.execute(
+                "SELECT amount_cents, method FROM credit_payments"
+                " WHERE sale_id=? AND client_ref=?", (sale_id, client_ref)).fetchone()
+            if existing:
+                if existing["amount_cents"] != amount or existing["method"] != repay_method:
+                    raise HTTPException(409, "还款金额或方式与原请求不一致")
+                return {"ok": True, "remaining_cents": due, "duplicate": True}
         if amount > due:
             raise HTTPException(400, "还款金额超过欠款")
         c.execute("UPDATE sales SET paid_cents=? WHERE id=?",
                   (sale["paid_cents"] + amount, sale_id))
         c.execute(
-            "INSERT INTO credit_payments(sale_id,amount_cents,cashier,created_at,method)"
-            " VALUES(?,?,?,?,?)",
-            (sale_id, amount, user["username"], now_iso(), repay_method),
+            "INSERT INTO credit_payments(sale_id,amount_cents,cashier,created_at,method,client_ref)"
+            " VALUES(?,?,?,?,?,?)",
+            (sale_id, amount, user["username"], now_iso(), repay_method, client_ref),
         )
     return {"ok": True, "remaining_cents": due - amount}
 
@@ -3012,6 +3043,7 @@ async def admin_restore(req: Request,
                     f" VALUES({','.join('?' * len(keys))})",
                     [row[k] for k in keys])
         c.execute("DELETE FROM sessions")
+        c.execute("DELETE FROM payment_claims")
     push_event({"type": "settings"})
     push_event({"type": "catalog"})
     return {"ok": True, "backup_snapshot": os.path.basename(snap)}
@@ -3053,6 +3085,26 @@ def _payments_read(sql, args=()):
         conn.close()
 
 
+def _claim_session(authorization):
+    return hashlib.sha256(authorization[7:].encode()).hexdigest()
+
+
+def _active_payment_claim(c, ref):
+    cutoff = (datetime.now(KL) - timedelta(minutes=10)).isoformat(timespec="seconds")
+    return c.execute(
+        "SELECT username, session_key FROM payment_claims"
+        " WHERE ref_no=? AND created_at>?", (ref, cutoff)).fetchone()
+
+
+def _bank_payment_amount(ref):
+    try:
+        rows = _payments_read(
+            "SELECT DISTINCT amount_cents FROM payments WHERE ref_no=? LIMIT 2", (ref,))
+    except sqlite3.Error:
+        raise HTTPException(503, "无法核对银行到账，请稍后重试")
+    return rows[0]["amount_cents"] if len(rows) == 1 else None
+
+
 @app.get("/api/payments")
 def list_payments(authorization: str = Header(default=""), limit: int = 300):
     current_user(authorization)
@@ -3092,25 +3144,26 @@ async def claim_payment(req: Request, authorization: str = Header(default="")):
     ref = str(body.get("ref_no", "")).strip()
     if not ref:
         raise HTTPException(400, "ref_no required")
+    session_key = _claim_session(authorization)
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        mode = c.execute("SELECT value FROM settings WHERE key='training_mode'").fetchone()
+        if mode and mode["value"] == "1":
+            return {"ok": True, "claimed": False, "by": "training"}
         sold = c.execute(
-            "SELECT id FROM sales WHERE bank_ref=? AND is_void=0"
+            "SELECT id FROM sales WHERE TRIM(bank_ref)=?"
             " AND is_training=0", (ref,)).fetchone()
         if sold:
             return {"ok": True, "claimed": False, "by": "posted"}
-        row = c.execute("SELECT * FROM payment_claims WHERE ref_no=?",
-                        (ref,)).fetchone()
-        if row:
-            if row["sale_id"]:
-                return {"ok": True, "claimed": False, "by": row["username"]}
-            age = (datetime.now(KL)
-                   - datetime.fromisoformat(row["created_at"])).total_seconds()
-            if age < 600 and row["username"] != user["username"]:
-                return {"ok": True, "claimed": False, "by": row["username"]}
-            c.execute("DELETE FROM payment_claims WHERE ref_no=?", (ref,))
+        row = _active_payment_claim(c, ref)
+        if row and row["session_key"] != session_key:
+            return {"ok": True, "claimed": False, "by": row["username"]}
         c.execute(
-            "INSERT INTO payment_claims(ref_no,username,created_at)"
-            " VALUES(?,?,?)", (ref, user["username"], now_iso()))
+            "INSERT INTO payment_claims(ref_no,username,created_at,session_key)"
+            " VALUES(?,?,?,?) ON CONFLICT(ref_no) DO UPDATE SET"
+            " username=excluded.username, created_at=excluded.created_at,"
+            " session_key=excluded.session_key",
+            (ref, user["username"], now_iso(), session_key))
     return {"ok": True, "claimed": True}
 
 
@@ -3118,15 +3171,15 @@ async def claim_payment(req: Request, authorization: str = Header(default="")):
 async def release_payment(req: Request,
                           authorization: str = Header(default="")):
     """Give up a claim without posting (cashier said 'not this sale')."""
-    user = current_user(authorization)
+    current_user(authorization)
     body = await req.json()
     ref = str(body.get("ref_no", "")).strip()
     if not ref:
         raise HTTPException(400, "ref_no required")
     with db() as c:
         c.execute(
-            "DELETE FROM payment_claims WHERE ref_no=? AND username=?"
-            " AND sale_id IS NULL", (ref, user["username"]))
+            "DELETE FROM payment_claims WHERE ref_no=? AND session_key=?",
+            (ref, _claim_session(authorization)))
     return {"ok": True}
 
 
@@ -3299,11 +3352,21 @@ def migrate():
         if "method" not in cpcols:
             c.execute("ALTER TABLE credit_payments ADD COLUMN"
                       " method TEXT NOT NULL DEFAULT 'CASH'")
+        if "client_ref" not in cpcols:
+            c.execute("ALTER TABLE credit_payments ADD COLUMN"
+                      " client_ref TEXT NOT NULL DEFAULT ''")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_credit_payments_client_ref"
+                  " ON credit_payments(sale_id,client_ref) WHERE client_ref<>''")
         c.execute("""CREATE TABLE IF NOT EXISTS payment_claims(
             ref_no TEXT PRIMARY KEY,
             username TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL DEFAULT '',
             sale_id INTEGER)""")
+        claim_cols = [r[1] for r in c.execute("PRAGMA table_info(payment_claims)")]
+        if "session_key" not in claim_cols:
+            c.execute("ALTER TABLE payment_claims ADD COLUMN"
+                      " session_key TEXT NOT NULL DEFAULT ''")
+            c.execute("DELETE FROM payment_claims")
         icols = [r[1] for r in c.execute("PRAGMA table_info(sale_items)")]
         if "discount_cents" not in icols:
             c.execute("ALTER TABLE sale_items ADD COLUMN"
