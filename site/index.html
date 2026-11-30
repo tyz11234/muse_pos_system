@@ -462,6 +462,8 @@
 <div id="checkout-modal" class="modal hidden">
   <div class="modal-card">
     <div class="modal-head"><span>结账</span><button class="modal-x" data-close="checkout-modal">✕</button></div>
+    <div id="checkout-retry" class="hint hidden" role="status"></div>
+    <div id="checkout-fields">
     <div class="pay-methods">
       <button data-method="CASH" class="pm active">现金</button>
       <button data-method="DUITNOW" class="pm">DuitNow QR</button>
@@ -516,6 +518,7 @@
         <div id="credit-auto" class="pay-auto hidden"></div>
       </div>
       <div class="row"><span>记账欠款</span><b id="credit-due">RM 0.00</b></div>
+    </div>
     </div>
     <button id="pay-confirm" class="btn primary big">确认收款</button>
   </div>
@@ -787,6 +790,6 @@
 
 <script src="assets/qrcode.min.js?v=1"></script>
 <script src="assets/emv.js?v=2"></script>
-<script src="assets/app.js?v=23"></script>
+<script src="assets/app.js?v=24"></script>
 </body>
 </html>
