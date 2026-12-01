@@ -97,7 +97,9 @@ async function doLogin() {
 }
 
 function logout(expired) {
-  if (session && !heldReceipt) localStorage.removeItem(cartStorageKey());
+  if (session && !heldReceipt && !pendingHold) {
+    try { sessionStorage.removeItem(cartStorageKey()); } catch (_) {}
+  }
   if (session && session.token) {
     fetch(REL('/api/auth/logout'), {
       method: 'POST',
@@ -106,6 +108,7 @@ function logout(expired) {
   }
   session = null;
   pendingCheckout = null;
+  pendingHold = null;
   heldReceipt = null;
   if (ws) { try { ws.close(); } catch (_) { /* already closed */ } ws = null; }
   cart.clear();
@@ -136,6 +139,7 @@ async function enterApp() {
   }
   restoreCart();
   pendingCheckout = pendingRequest('checkout');
+  pendingHold = pendingRequest('hold');
   renderPos();
   switchTab('pos');
   applyRoleUi();
@@ -255,6 +259,7 @@ function renderPos() {
 }
 
 function addToCart(p) {
+  if (pendingHold) { toast('请先确认原挂单'); return; }
   if (heldReceipt) { toast('请先确认取回挂单'); return; }
   if (pendingCheckout) { openCheckout(); return; }
   const line = cart.get(p.id) || { p, qty: 0, disc: 0 };
@@ -283,6 +288,7 @@ function postAudit(body) {
     .catch(() => { /* audit is best-effort from the till */ });
 }
 async function editLineDiscount(entry) {
+  if (pendingHold) { toast('请先确认原挂单'); return; }
   if (heldReceipt) { toast('请先确认取回挂单'); return; }
   if (pendingCheckout) { openCheckout(); return; }
   const { p } = entry;
@@ -339,13 +345,13 @@ function cartStorageKey() {
 function saveCart() {
   try {
     if (!session) return false;
-    if (!cart.size) { localStorage.removeItem(cartStorageKey()); return true; }
+    if (!cart.size) { sessionStorage.removeItem(cartStorageKey()); return true; }
     const items = [];
     cart.forEach(({ p, qty, disc }) => items.push({
       product_id: p.id, name: p.name, price_cents: p.price_cents,
       qty, disc: disc || 0, snap: !!p._snap,
     }));
-    localStorage.setItem(cartStorageKey(), JSON.stringify({
+    sessionStorage.setItem(cartStorageKey(), JSON.stringify({
       items, discount: $('cart-discount').value || '0', heldReceipt,
     }));
     return true;
@@ -354,7 +360,7 @@ function saveCart() {
 
 function restoreCart() {
   try {
-    const raw = localStorage.getItem(cartStorageKey()) || localStorage.getItem('pos2_cart');
+    const raw = tabData(cartStorageKey()) || tabData('pos2_cart', true);
     if (!raw) return;
     const saved = JSON.parse(raw);
     heldReceipt = saved.heldReceipt || null;
@@ -375,7 +381,6 @@ function restoreCart() {
       $('cart-discount').dataset.audited =
         String(Math.round(parseFloat(saved.discount) * 100) || 0);
     }
-    if (saveCart()) localStorage.removeItem('pos2_cart');
   } catch (_) { /* corrupted snapshot: start fresh */ }
 }
 
@@ -400,6 +405,7 @@ function renderCart() {
       '<span class="cprice">' + fmt(g - disc) + '</span>';
     const [minus, plus] = row.querySelectorAll('.qtybtn');
     minus.onclick = () => {
+      if (pendingHold) { toast('请先确认原挂单'); return; }
       if (heldReceipt) { toast('请先确认取回挂单'); return; }
       if (pendingCheckout) { openCheckout(); return; }
       entry.qty -= 1;
@@ -407,6 +413,7 @@ function renderCart() {
       renderCart();
     };
     plus.onclick = () => {
+      if (pendingHold) { toast('请先确认原挂单'); return; }
       if (heldReceipt) { toast('请先确认取回挂单'); return; }
       if (pendingCheckout) { openCheckout(); return; }
       const want = entry.qty + 1;
@@ -434,7 +441,8 @@ function renderCart() {
     (t.rounding > 0 ? '+' : '−') + fmt(Math.abs(t.rounding));
   $('cart-total').textContent = fmt(t.total);
   $('checkout-btn').disabled = !cart.size && !pendingCheckout;
-  $('cart-discount').disabled = !!pendingCheckout || !!heldReceipt;
+  $('cart-discount').disabled = !!pendingCheckout || !!heldReceipt || !!pendingHold;
+  $('hold-btn').textContent = pendingHold ? '重试原挂单' : '挂单';
 }
 
 /* ---------------- checkout ---------------- */
@@ -452,14 +460,26 @@ function pendingRequest(name, value) {
   const key = 'pos2_pending:' + session.user.username + ':' + name;
   if (value === undefined) {
     if (pendingRequests.has(key)) return pendingRequests.get(key);
-    try { return JSON.parse(localStorage.getItem(key)); } catch (_) { return null; }
+    try { return JSON.parse(tabData(key)); } catch (_) { return null; }
   }
   pendingRequests.set(key, value);
   try {
-    if (value) localStorage.setItem(key, JSON.stringify(value));
-    else localStorage.removeItem(key);
+    if (value) sessionStorage.setItem(key, JSON.stringify(value));
+    else sessionStorage.removeItem(key);
   } catch (_) { /* requests can still be retried in the current tab */ }
   return value;
+}
+
+function tabData(key, legacyCartOnly = false) {
+  try {
+    const saved = legacyCartOnly ? null : sessionStorage.getItem(key);
+    if (saved !== null) return saved;
+    const legacy = localStorage.getItem(key);
+    if (legacy === null) return null;
+    sessionStorage.setItem(legacyCartOnly ? cartStorageKey() : key, legacy);
+    localStorage.removeItem(key);
+    return legacy;
+  } catch (_) { return null; }
 }
 
 function requestRejected(error) {
@@ -480,6 +500,7 @@ function showCheckoutRetry() {
 let checkoutLoading = false;
 
 async function openCheckout() {
+  if (pendingHold) { toast('请先重试原挂单'); return; }
   if (heldReceipt && !(await finishHeldPickup())) return;
   if (checkoutBusy || checkoutLoading) return;
   $('checkout-modal').classList.remove('hidden');
@@ -659,24 +680,25 @@ async function submitCheckout() {
     if (!v) { toast('已取消结账（未输入管理员 PIN）'); return; }
     adminPin = v;
   }
-  let bankRef = '';
+  let bankPayment = null;
   if (!training && paid > 0 && (method === 'DUITNOW' || (method === 'CREDIT' && deposit === 'DUITNOW'))) {
-    bankRef = await verifyBankPayment(paid);
-    if (bankRef === null) return;
+    bankPayment = await verifyBankPayment(paid);
+    if (!bankPayment) return;
   }
   if (session?.user.username !== signedInAs || $('checkout-modal').classList.contains('hidden') ||
       payMethod !== method || depositMethod !== deposit || cartTotals().raw !== t.raw ||
       (method === 'CREDIT' && paid !== creditDepositCents())) {
-    if (bankRef) releasePayment(bankRef);
+    if (bankPayment && !bankPayment.manual) releasePayment(bankPayment.ref);
     return;
   }
   const body = {
     items, method,
     discount_cents: t.discount, paid_cents: paid,
     expected_total_cents: method === 'CREDIT' ? t.raw : total,
-    bank_ref: bankRef,
-    bank_claimed: !!bankRef,
-    bank_verified: !!bankRef,
+    bank_ref: bankPayment?.ref || '',
+    bank_claimed: !!bankPayment && !bankPayment.manual,
+    bank_verified: !!bankPayment && !bankPayment.manual,
+    bank_manual: bankPayment?.manual || false,
     customer_id: customerId,
     customer_phone: phone || undefined,
     deposit_method: method === 'CREDIT' ? deposit : undefined,
@@ -3022,18 +3044,19 @@ async function verifyBankPayment(amount) {
     { label: '输入顾客付款凭证的流水号', value: 'bank' },
     { label: '银行尚未同步，已人工核实', value: 'manual' },
   ], '请核对付款凭证、实际到账和本单金额。相同金额可能属于不同订单。');
-  if (choice === 'manual') {
-    return confirm('确认已从银行核实本单实收 ' + fmt(amount) + '？') ? '' : null;
-  }
-  if (choice !== 'bank') return null;
+  if (choice !== 'bank' && choice !== 'manual') return null;
   const entered = await uiPrompt('输入本单银行流水号', '');
   if (!entered?.trim() || !session || $('checkout-modal').classList.contains('hidden')) return null;
   const ref = entered.trim();
+  if (choice === 'manual') {
+    return confirm('确认已从银行核实流水 ' + ref + '，实收 ' + fmt(amount) + '？')
+      ? { ref, manual: true } : null;
+  }
   const claim = await api('/api/payments/claim', {
     method: 'POST', body: JSON.stringify({ ref_no: ref, amount_cents: amount }),
   });
   if (!claim.claimed) throw new Error('此流水已入账或正在其他设备处理');
-  return ref;
+  return { ref, manual: false };
 }
 
 function releasePayment(ref) {
@@ -3065,7 +3088,7 @@ async function loadPayments() {
       row.className = 'li';
       row.innerHTML =
         '<span class="grow"><span class="t">' + fmt(p.amount_cents) + '</span>' +
-        '<span class="s">' + esc(p.time_kl) + ' · Ref ' + esc(p.ref_no) +
+        '<span class="s">' + esc(p.time_kl || '时间未识别') + ' · Ref ' + esc(p.ref_no) +
         '</span></span>';
       const btn = document.createElement('button');
       btn.className = 'replay';
@@ -3082,6 +3105,8 @@ async function loadPayments() {
 
 /* ---------------- held orders (P2) ---------------- */
 let heldItems = [];
+let pendingHold = null;
+let holdBusy = false;
 
 async function loadHeldCount() {
   try {
@@ -3092,25 +3117,48 @@ async function loadHeldCount() {
 }
 
 async function holdCart() {
+  if (!session || holdBusy || checkoutBusy || checkoutLoading || heldBusy) return;
   if (heldReceipt) { await finishHeldPickup(); return; }
   if (pendingCheckout) { openCheckout(); return; }
-  if (!cart.size) { toast('购物车是空的'); return; }
-  const payload = { items: [], discount_cents: cartTotals().discount };
-  cart.forEach(({ p, qty, disc }) => payload.items.push({
-    product_id: p.id, name: p.name, price_cents: p.price_cents, qty,
-    discount_cents: disc || 0,
-  }));
+  if (!pendingHold) {
+    if (!cart.size) { toast('购物车是空的'); return; }
+    const items = Array.from(cart.values(), ({ p, qty, disc }) => ({
+      product_id: p.id, name: p.name, price_cents: p.price_cents, qty, discount_cents: disc || 0,
+    }));
+    pendingHold = pendingRequest('hold', {
+      client_ref: newRequestRef(),
+      payload: { items, discount_cents: cartTotals().discount },
+    });
+  }
+  const owner = session.user.username;
+  const body = pendingHold;
+  holdBusy = true;
+  $('hold-btn').disabled = true;
+  renderCart();
   try {
     const d = await api('/api/held', {
-      method: 'POST', body: JSON.stringify({ payload }),
+      method: 'POST', body: JSON.stringify(body),
     });
+    if (!d?.hold_no) throw new Error('未收到挂单结果');
+    if (session?.user.username !== owner || pendingHold !== body) return;
+    pendingHold = pendingRequest('hold', null);
     cart.clear();
     $('cart-discount').value = '0';
     $('cart-discount').dataset.audited = '0';
     renderCart();
     toast('已挂单 ' + d.hold_no);
     loadHeldCount();
-  } catch (e) { toast('挂单失败：' + e.message); }
+  } catch (e) {
+    if (session?.user.username !== owner || pendingHold !== body) return;
+    if (requestRejected(e)) {
+      pendingHold = pendingRequest('hold', null);
+      renderCart();
+      toast('挂单失败：' + e.message);
+    } else toast('挂单结果待确认，请重试原挂单');
+  } finally {
+    holdBusy = false;
+    $('hold-btn').disabled = false;
+  }
 }
 
 function openHeld() {
@@ -3192,6 +3240,7 @@ async function resumeHeld(h) {
 }
 
 async function pickupHeld(h) {
+  if (pendingHold) { toast('请先确认原挂单'); return; }
   if (heldReceipt) { await finishHeldPickup(); return; }
   if (pendingCheckout) { openCheckout(); return; }
   if (cart.size && !confirm('购物车已有商品，取回挂单将替换它，继续？')) return;
