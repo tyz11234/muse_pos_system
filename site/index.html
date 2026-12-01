@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>CNKH POS 2.0</title>
-<link rel="stylesheet" href="assets/app.css?v=12">
+<link rel="stylesheet" href="assets/app.css?v=13">
 </head>
 <body>
 
@@ -422,7 +422,6 @@
             </select></label>
           <label>缺货提醒阈值 <input id="set-low-stock" type="number" min="0"></label>
           <label class="check-row"><input id="set-images-enabled" type="checkbox"> 商品图片（总开关）</label>
-          <label class="check-row"><input id="set-bt-enabled" type="checkbox"> 蓝牙小票机（打包 App 后生效；网页版用系统打印）</label>
           <label class="check-row"><input id="set-training" type="checkbox"> 训练模式（练习结账：不扣库存、不计营业额、不产生欠款）</label>
           <button id="set-save" class="btn primary">保存设置</button>
           <div class="hint">设置保存在服务器，所有设备打开即一致。员工只能查看，不能修改。</div>
@@ -493,7 +492,6 @@
         <div class="qr-amount pay-due">RM 0.00</div>
       </div>
       <div id="pay-qr-note" class="hint center">请顾客扫码付款，付款后点确认收款。</div>
-      <div id="pay-auto" class="pay-auto hidden"></div>
       <button id="qr-full-btn" class="btn big">全屏显示 QR</button>
     </div>
     <div id="pay-card" class="pay-pane hidden">
@@ -515,7 +513,6 @@
           <div id="credit-qr-box" class="qr-box"></div>
           <div class="qr-amount" id="credit-qr-amt">RM 0.00</div>
         </div>
-        <div id="credit-auto" class="pay-auto hidden"></div>
       </div>
       <div class="row"><span>记账欠款</span><b id="credit-due">RM 0.00</b></div>
     </div>
@@ -628,6 +625,8 @@
 <div id="purchase-modal" class="modal hidden">
   <div class="modal-card wide">
     <div class="modal-head"><span>新建采购（入货）</span><button class="modal-x" data-close="purchase-modal">✕</button></div>
+    <div id="pur-retry" class="hint hidden" role="status"></div>
+    <div id="pur-fields">
     <label>供应商 <select id="pur-supplier"></select></label>
     <div class="two">
       <label>进货单号 <input id="pur-invoice" type="text"></label>
@@ -653,6 +652,7 @@
     <div id="pur-lines"></div>
     <button id="pur-line-add" class="btn" type="button">＋ 加一行</button>
     <div class="row total"><span>采购总计</span><b id="pur-total">RM 0.00</b></div>
+    </div>
     <button id="pur-save" class="btn primary big">确认入货（库存增加）</button>
   </div>
 </div>
@@ -789,7 +789,7 @@
 <div id="pay-banner" class="pay-banner hidden"></div>
 
 <script src="assets/qrcode.min.js?v=1"></script>
-<script src="assets/emv.js?v=2"></script>
-<script src="assets/app.js?v=24"></script>
+<script src="assets/emv.js?v=3"></script>
+<script src="assets/app.js?v=25"></script>
 </body>
 </html>
