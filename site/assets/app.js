@@ -97,7 +97,7 @@ async function doLogin() {
 }
 
 function logout(expired) {
-  stopAuto();
+  if (session && !heldReceipt) localStorage.removeItem(cartStorageKey());
   if (session && session.token) {
     fetch(REL('/api/auth/logout'), {
       method: 'POST',
@@ -106,9 +106,9 @@ function logout(expired) {
   }
   session = null;
   pendingCheckout = null;
+  heldReceipt = null;
   if (ws) { try { ws.close(); } catch (_) { /* already closed */ } ws = null; }
   cart.clear();
-  localStorage.removeItem('pos2_cart');
   localStorage.removeItem('pos2_session');
   document.querySelectorAll('.modal').forEach((m) => m.classList.add('hidden'));
   $('pay-banner').classList.add('hidden');
@@ -141,6 +141,7 @@ async function enterApp() {
   applyRoleUi();
   connectWs();
   loadHeldCount();
+  if (heldReceipt) finishHeldPickup();
 }
 
 /* Role-based UI: staff get a working till, admins get the back office.
@@ -164,7 +165,6 @@ async function refreshSettings() {
     $('login-store-name').textContent = settings.store_name || '收银系统 2.0';
     $('train-badge').classList.toggle('hidden', settings.training_mode !== '1');
     if (wasTraining !== (settings.training_mode === '1')) {
-      stopAuto();
       $('qr-full').classList.add('hidden');
       if (!pendingCheckout && !$('checkout-modal').classList.contains('hidden')) showPayPane();
     }
@@ -255,6 +255,7 @@ function renderPos() {
 }
 
 function addToCart(p) {
+  if (heldReceipt) { toast('请先确认取回挂单'); return; }
   if (pendingCheckout) { openCheckout(); return; }
   const line = cart.get(p.id) || { p, qty: 0, disc: 0 };
   const want = line.qty + 1;
@@ -282,6 +283,7 @@ function postAudit(body) {
     .catch(() => { /* audit is best-effort from the till */ });
 }
 async function editLineDiscount(entry) {
+  if (heldReceipt) { toast('请先确认取回挂单'); return; }
   if (pendingCheckout) { openCheckout(); return; }
   const { p } = entry;
   const gross = Math.round(p.price_cents * entry.qty);
@@ -330,25 +332,32 @@ function cartTotals() {
     discount: orderDisc, raw, total, rounding: total - raw };
 }
 
+function cartStorageKey() {
+  return 'pos2_cart:' + session.user.username;
+}
+
 function saveCart() {
   try {
-    if (!cart.size) { localStorage.removeItem('pos2_cart'); return; }
+    if (!session) return false;
+    if (!cart.size) { localStorage.removeItem(cartStorageKey()); return true; }
     const items = [];
     cart.forEach(({ p, qty, disc }) => items.push({
       product_id: p.id, name: p.name, price_cents: p.price_cents,
       qty, disc: disc || 0, snap: !!p._snap,
     }));
-    localStorage.setItem('pos2_cart', JSON.stringify({
-      items, discount: $('cart-discount').value || '0',
+    localStorage.setItem(cartStorageKey(), JSON.stringify({
+      items, discount: $('cart-discount').value || '0', heldReceipt,
     }));
-  } catch (_) { /* storage unavailable */ }
+    return true;
+  } catch (_) { return false; }
 }
 
 function restoreCart() {
   try {
-    const raw = localStorage.getItem('pos2_cart');
+    const raw = localStorage.getItem(cartStorageKey()) || localStorage.getItem('pos2_cart');
     if (!raw) return;
     const saved = JSON.parse(raw);
+    heldReceipt = saved.heldReceipt || null;
     (saved.items || []).forEach((it) => {
       const live = products.find((x) => x.id === it.product_id);
       if (live && !it.snap) {
@@ -366,6 +375,7 @@ function restoreCart() {
       $('cart-discount').dataset.audited =
         String(Math.round(parseFloat(saved.discount) * 100) || 0);
     }
+    if (saveCart()) localStorage.removeItem('pos2_cart');
   } catch (_) { /* corrupted snapshot: start fresh */ }
 }
 
@@ -390,12 +400,14 @@ function renderCart() {
       '<span class="cprice">' + fmt(g - disc) + '</span>';
     const [minus, plus] = row.querySelectorAll('.qtybtn');
     minus.onclick = () => {
+      if (heldReceipt) { toast('请先确认取回挂单'); return; }
       if (pendingCheckout) { openCheckout(); return; }
       entry.qty -= 1;
       if (entry.qty <= 0) cart.delete(p.id); else cart.set(p.id, entry);
       renderCart();
     };
     plus.onclick = () => {
+      if (heldReceipt) { toast('请先确认取回挂单'); return; }
       if (pendingCheckout) { openCheckout(); return; }
       const want = entry.qty + 1;
       if (!p._snap && typeof p.stock_qty === 'number' && want > p.stock_qty) {
@@ -422,7 +434,7 @@ function renderCart() {
     (t.rounding > 0 ? '+' : '−') + fmt(Math.abs(t.rounding));
   $('cart-total').textContent = fmt(t.total);
   $('checkout-btn').disabled = !cart.size && !pendingCheckout;
-  $('cart-discount').disabled = !!pendingCheckout;
+  $('cart-discount').disabled = !!pendingCheckout || !!heldReceipt;
 }
 
 /* ---------------- checkout ---------------- */
@@ -465,16 +477,49 @@ function showCheckoutRetry() {
   }
 }
 
-function openCheckout() {
+let checkoutLoading = false;
+
+async function openCheckout() {
+  if (heldReceipt && !(await finishHeldPickup())) return;
+  if (checkoutBusy || checkoutLoading) return;
   $('checkout-modal').classList.remove('hidden');
   showCheckoutRetry();
   if (pendingCheckout) return;
+  checkoutLoading = true;
+  $('checkout-fields').classList.add('hidden');
+  $('pay-confirm').disabled = true;
+  try {
+    await loadCatalog();
+    if (!session || $('checkout-modal').classList.contains('hidden')) return;
+    const live = new Map(products.map(p => [p.id, p]));
+    if (Array.from(cart.keys()).some(id => !live.has(id))) {
+      $('checkout-modal').classList.add('hidden');
+      toast('购物车有商品已下架，请移除后再结账');
+      return;
+    }
+    let changed = false;
+    cart.forEach((entry, id) => {
+      const product = live.get(id);
+      changed ||= product.price_cents !== entry.p.price_cents;
+      entry.p = product;
+    });
+    renderCart();
+    if (changed) toast('商品价格已更新，请按最新金额收款');
+  } catch (_) {
+    $('checkout-modal').classList.add('hidden');
+    toast('暂时无法核对售价，请重试');
+    return;
+  } finally {
+    checkoutLoading = false;
+    $('pay-confirm').disabled = false;
+  }
+  $('checkout-fields').classList.remove('hidden');
   // a fresh checkout starts clean: never carry the previous sale's
   // customer / phone into the next sale
   const cc = $('co-customer');
   if (cc) cc.value = '';
   const cp = $('co-phone');
-  if (cp) { cp.value = ''; delete cp.dataset.auto; }
+  if (cp) { cp.value = ''; delete cp.dataset.customerId; }
   $('pay-paid').dataset.touched = '';
   $('credit-deposit').value = '';
   depositMethod = 'CASH';
@@ -485,33 +530,9 @@ function openCheckout() {
     b.classList.toggle('active', b.dataset.method === 'CASH'));
   fillCustomerSelect();
   showPayPane();
-  // Refresh cart prices from the server: a price changed on another
-  // device (or a held order's snapshot price) must never leave the
-  // client total disagreeing with what the server will charge.
-  (async () => {
-    try {
-      await loadCatalog();
-      let changed = false;
-      cart.forEach((entry, pid) => {
-        const np = products.find((p) => p.id === pid);
-        if (np && np.price_cents !== entry.p.price_cents) {
-          entry.p = np;
-          changed = true;
-        }
-      });
-      if (changed) {
-        renderCart();
-        if (!pendingCheckout && !$('checkout-modal').classList.contains('hidden')) {
-          showPayPane();
-          toast('部分商品价格已更新，已按最新价格显示');
-        }
-      }
-    } catch (_) { /* offline: the server stays the source of truth */ }
-  })();
 }
 
 function showPayPane() {
-  if (autoPayment && !paymentMatchesCheckout(autoPayment)) stopAuto();
   const t = cartTotals();
   const { total } = t;
   document.querySelectorAll('.pay-due').forEach((el) => { el.textContent = fmt(total); });
@@ -547,7 +568,7 @@ function showPayPane() {
       const dyn = emvBuildDynamic(payload, total);
       if (dyn) {
         box.innerHTML = qrSvgSafe(dyn, 5);
-        $('pay-qr-note').textContent = '金额已锁定，请顾客扫码付款，付款后点确认收款。';
+        $('pay-qr-note').textContent = '金额已锁定。收款后请按付款凭证核对本单流水。';
       } else {
         box.innerHTML = qrSvgSafe(payload, 5);
         $('pay-qr-note').textContent = '静态收款码（动态载荷构建失败），请顾客自行输入金额。';
@@ -568,29 +589,25 @@ function updateChange() {
   $('pay-change').textContent = fmt(Math.max(0, paid - total));
 }
 
-async function confirmSale(payment) {
-  if (checkoutBusy) return;
+async function confirmSale() {
+  if (checkoutBusy || checkoutLoading) return;
   checkoutBusy = true;
   $('pay-confirm').disabled = true;
   try {
-    await submitCheckout(payment);
+    await submitCheckout();
+  } catch (e) {
+    toast(e.message);
   } finally {
-    if (payment && autoPayment === payment) stopAuto();
     checkoutBusy = false;
     $('pay-confirm').disabled = false;
   }
 }
 
-async function submitCheckout(payment) {
+async function submitCheckout() {
   const signedInAs = session?.user.username;
   if (!signedInAs) return;
   if (pendingCheckout) {
     await postCheckout(pendingCheckout);
-    return;
-  }
-  if (payment && (autoPayment !== payment || !paymentMatchesCheckout(payment))) {
-    stopAuto();
-    toast('应收金额或结账状态已更改，请核对到账');
     return;
   }
   const t = cartTotals();
@@ -621,15 +638,19 @@ async function submitCheckout(payment) {
       if (!confirm('库存不足：' + p.name + '（有 ' + p.stock_qty + '）\n仍结账？')) return;
     }
   }
+  const method = payMethod;
+  const deposit = depositMethod;
+  const training = settings.training_mode === '1';
   const items = [];
   cart.forEach(({ p, qty, disc }) => {
-    const line = { product_id: p.id, qty };
+    const line = { product_id: p.id, qty, expected_price_cents: p.price_cents };
     if (disc) line.discount_cents = Math.min(disc, Math.round(p.price_cents * qty));
     items.push(line);
   });
   const totalDisc = t.discount +
     items.reduce((a, l) => a + (l.discount_cents || 0), 0);
-  const pinAbove = parseInt(settings.discount_pin_above_cents || '5000', 10) || 5000;
+  const limit = parseInt(settings.discount_pin_above_cents, 10);
+  const pinAbove = Number.isNaN(limit) ? 5000 : limit;
   let adminPin = '';
   if (totalDisc > pinAbove) {
     const v = await uiPrompt(
@@ -638,24 +659,30 @@ async function submitCheckout(payment) {
     if (!v) { toast('已取消结账（未输入管理员 PIN）'); return; }
     adminPin = v;
   }
-  if (payment && (autoPayment !== payment || !paymentMatchesCheckout(payment))) {
-    stopAuto();
-    toast('应收金额或结账状态已更改，请核对到账');
+  let bankRef = '';
+  if (!training && paid > 0 && (method === 'DUITNOW' || (method === 'CREDIT' && deposit === 'DUITNOW'))) {
+    bankRef = await verifyBankPayment(paid);
+    if (bankRef === null) return;
+  }
+  if (session?.user.username !== signedInAs || $('checkout-modal').classList.contains('hidden') ||
+      payMethod !== method || depositMethod !== deposit || cartTotals().raw !== t.raw ||
+      (method === 'CREDIT' && paid !== creditDepositCents())) {
+    if (bankRef) releasePayment(bankRef);
     return;
   }
-  if (session?.user.username !== signedInAs) return;
   const body = {
-    items, method: payMethod,
+    items, method,
     discount_cents: t.discount, paid_cents: paid,
-    bank_ref: payment?.ref_no || '',
-    bank_claimed: !!payment,
+    expected_total_cents: method === 'CREDIT' ? t.raw : total,
+    bank_ref: bankRef,
+    bank_claimed: !!bankRef,
+    bank_verified: !!bankRef,
     customer_id: customerId,
     customer_phone: phone || undefined,
-    deposit_method: payMethod === 'CREDIT' ? depositMethod : undefined,
-    is_training: settings.training_mode === '1',
+    deposit_method: method === 'CREDIT' ? deposit : undefined,
+    is_training: training,
     client_ref: newRequestRef(),
   };
-  stopAuto(false);
   pendingCheckout = pendingRequest('checkout', body);
   showCheckoutRetry();
   await postCheckout(body, adminPin);
@@ -678,6 +705,9 @@ async function postCheckout(body, adminPin) {
       showCheckoutRetry();
       renderCart();
       toast('结账失败：' + e.message);
+      if (/售价已变动|应收金额已变动/.test(e.message)) {
+        $('checkout-modal').classList.add('hidden');
+      }
     } else {
       renderCart();
       toast('结账结果待确认，请重试原结账');
@@ -811,6 +841,8 @@ function openProduct(p) {
   $('prod-barcode').value = p ? (p.barcode || '') : '';
   $('prod-sku').value = p ? (p.sku || '') : '';
   $('prod-stock').value = '';
+  $('prod-stock').dataset.revision = p?.stock_revision ?? 0;
+  $('prod-stock').dataset.stock = p?.stock_qty ?? 0;
   $('prod-stock').placeholder = p ? ('当前库存 ' + p.stock_qty + '，不填 = 不改') : '0';
   $('prod-reorder').value = p ? (p.reorder_level || 0) : 0;
   $('prod-active').checked = p ? !!p.is_active : true;
@@ -845,7 +877,12 @@ async function saveProduct() {
   }
   if (id) {
     body.id = parseInt(id);
-    if ($('prod-stock').value !== '') body.stocktake = parseFloat($('prod-stock').value);
+    if ($('prod-stock').value !== '') {
+      const input = $('prod-stock');
+      body.stocktake = parseFloat(input.value);
+      body.stock_revision = Number(input.dataset.revision);
+      body.expected_stock_qty = Number(input.dataset.stock);
+    }
   } else {
     body.stock_qty = parseFloat($('prod-stock').value || '0');
   }
@@ -910,8 +947,9 @@ async function loadSales() {
 }
 
 async function loadToday() {
-  const day = new Date().toLocaleDateString('sv-SE');
   try {
+    const dash = await api('/api/dashboard');
+    const day = dash.date;
     const box = $('today-list');
     box.innerHTML = '';
     // page through every sale of the day (the old single limit=200 fetch
@@ -922,7 +960,7 @@ async function loadToday() {
         '&limit=500&offset=' + offset);
       const items = d.items || [];
       items.forEach((s) => {
-        if (s.is_void) return;  // Today excludes voided sales entirely
+        if (s.is_void || s.is_training) return;
         box.appendChild(saleRowEl(s));
       });
       if (items.length < 500 || offset > 5000) break;
@@ -930,7 +968,6 @@ async function loadToday() {
     }
     if (!box.children.length)
       box.innerHTML = '<div class="cart-empty">今天还没有销售</div>';
-    const dash = await api('/api/dashboard');
     $('today-summary').textContent =
       '今日 ' + dash.tickets + ' 单 · ' + fmt(dash.sales_total_cents);
   } catch (e) { toast('载入今日销售失败：' + e.message); }
@@ -966,12 +1003,28 @@ async function openSale(id) {
 
 async function voidSale() {
   if (!currentSaleId) return;
-  if (!confirm('确定作废这一单？库存会加回去。')) return;
+  const saleId = currentSaleId;
+  let detail;
+  try { detail = await api('/api/sales/' + saleId); }
+  catch (e) { toast('无法核对原单：' + e.message); return; }
+  const sale = detail.sale;
+  if (sale.is_void || currentSaleId !== saleId) return;
+  const refunded = !sale.is_training && sale.paid_cents > sale.change_cents;
+  const breakdown = Object.entries(detail.refund_amounts || {}).map(
+    ([method, amount]) => (METHOD_LABEL[method] || method) + ' ' + fmt(amount)).join('、');
+  const message = refunded
+    ? '确认已按原付款方式退回全部已收款 ' + fmt(sale.paid_cents - sale.change_cents) +
+      '？' + (breakdown ? '\n' + breakdown : '') + '\nPOS 只登记退款，作废后会加回库存。'
+    : '确定作废这一单？正式订单的库存会加回去。';
+  if (!confirm(message)) return;
   const note = await uiPrompt('作废备注（可留空）', '');
   if (note === null) return;
   try {
-    await api('/api/sales/' + currentSaleId + '/void', {
-      method: 'POST', body: JSON.stringify({ note: note.trim() }),
+    await api('/api/sales/' + saleId + '/void', {
+      method: 'POST', body: JSON.stringify({
+        note: note.trim(), refund_confirmed: !!refunded,
+        refund_cents: refunded ? sale.paid_cents - sale.change_cents : 0,
+      }),
     });
     $('sale-modal').classList.add('hidden');
     toast('已作废');
@@ -1002,7 +1055,7 @@ function renderSettings() {
    'set-receipt-header', 'set-receipt-footer', 'set-receipt-notes',
    'set-receipt-width', 'set-low-stock', 'set-hold-timeout',
    'set-stock-policy', 'set-scan-feedback', 'set-training',
-   'set-images-enabled', 'set-bt-enabled', 'set-show-sku',
+   'set-images-enabled', 'set-show-sku',
    'set-show-cashier', 'set-show-datetime', 'set-show-payment',
    'set-show-change', 'set-show-discount', 'set-show-unit-price',
    'set-show-qty', 'set-show-qr'].forEach((id) => { $(id).disabled = ro; });
@@ -1029,7 +1082,6 @@ function renderSettings() {
   setChk('set-show-qty', 'receipt_show_qty', '1');
   setChk('set-show-qr', 'receipt_show_duitnow_qr', '0');
   setChk('set-images-enabled', 'product_images_enabled', '0');
-  setChk('set-bt-enabled', 'bt_printer_enabled', '0');
   $('set-training').checked = settings.training_mode === '1';
   $('set-stock-policy').value = settings.stock_policy || 'warn';
   $('set-scan-feedback').value = settings.scan_feedback || 'beep';
@@ -1048,7 +1100,6 @@ async function saveSettings() {
     hold_timeout_minutes: $('set-hold-timeout').value.trim() || '30',
     scan_feedback: $('set-scan-feedback').value,
     product_images_enabled: $('set-images-enabled').checked ? '1' : '0',
-    bt_printer_enabled: $('set-bt-enabled').checked ? '1' : '0',
     training_mode: $('set-training').checked ? '1' : '0',
   });
   delete body.duitnow_qr_payload;
@@ -1451,12 +1502,20 @@ function renderStocktake() {
         const v = parseFloat(input.value);
         if (isNaN(v) || v < 0) { toast('实盘数量无效'); return; }
         try {
-          await api('/api/products', { method: 'POST', body: JSON.stringify(
-            { id: pr.id, name: pr.name, stocktake: v }) });
+          await api('/api/products/' + pr.id + '/stocktake', {
+            method: 'POST', body: JSON.stringify({
+              stocktake: v, stock_revision: pr.stock_revision, expected_stock_qty: pr.stock_qty,
+            }),
+          });
           toast('已盘点：' + pr.name + ' → ' + v);
           await loadCatalog();
           renderStocktake();
-        } catch (e) { toast('盘点失败：' + e.message); }
+        } catch (e) {
+          if (e.status === 409) {
+            try { await loadCatalog(); renderStocktake(); } catch (_) {}
+          }
+          toast('盘点失败：' + e.message);
+        }
       };
       box.appendChild(row);
     });
@@ -1644,15 +1703,15 @@ async function restoreFlow(file) {
 const TRAINING_LESSONS = [
   ['1 · 登录与权限', '开机后选自己的账号输 PIN 登录。管理员能进「管理」中心改商品、作废、清零；员工负责日常收银。连错 5 次 PIN 会锁定 5 分钟。'],
   ['2 · 商品销售', '在收银页点商品卡加入购物车（或用搜索/分类筛选），数量用 +/− 调整；手指往下滚时商品架会收起，合计与结账键始终在底部。总价有变动先跟顾客确认再结账。'],
-  ['3 · 收款', '结账选付款方式：现金输实收看找零；DuitNow 出示动态码（金额已锁定），顾客付完系统会自动对账入账（5 秒内可点「不是这单」）；刷卡在刷卡机完成后再确认。赊账必须选客户，可先收定金并选定金方式。非赊账金额按 5 仙规则舍入。'],
-  ['4 · 退款（作废）', '退款 = 管理员在销售记录里把原单作废（要填备注），库存自动回滚。已提交 e-Invoice 的单作废前先与管理员核对发票状态。'],
+  ['3 · 收款', '结账选付款方式：现金输实收看找零；DuitNow 出示动态码（金额已锁定），顾客付完后，按付款凭证核对银行流水，再确认收款；刷卡在刷卡机完成后再确认。赊账必须选客户，可先收定金并选定金方式。非赊账金额按 5 仙规则舍入。'],
+  ['4 · 退款（作废）', '退款须先按原付款方式操作，再由管理员确认已退款并作废原单。POS 会登记退款并恢复库存。已提交 e-Invoice 的单作废前先与管理员核对发票状态。'],
   ['5 · 库存', '销售自动扣库存，进货自动加库存，盘点页可逐个商品填实盘数校正。库存不足时系统会提醒；设为「禁止」策略时不足不能卖。'],
-  ['6 · 手机连接（服务器）', '本系统所有设备打开同一个服务器地址即是同一套数据，无需配对：手机、平板、电脑浏览器打开 http://43.156.169.203:88/ 登录即可。'],
+  ['6 · 手机连接（服务器）', '本系统所有设备打开同一个服务器地址即是同一套数据，无需配对：在手机、平板、电脑打开店铺配置的 HTTPS 地址登录。'],
   ['7 · 数据同步', '服务器是唯一主本：任何设备做的销售、改价、盘点即时写到服务器，其他设备自动刷新，不需要手动同步。'],
   ['8 · 数据备份', '管理员在设置 → 数据导出可导出销售/商品/收款 CSV 与全量备份 JSON；开业前清零在「管理 → 维护」，先算影响再执行。'],
   ['9 · e-Invoice 设置', 'e-Invoice 需要 MyInvois 凭证在服务器配置；未配置前所有单据状态为 Pending，不影响正常收银。'],
   ['10 · e-Invoice 提交', '配置凭证后系统按单提交，可在设置 → e-Invoice 状态查看每单进度（Pending / Submitted / Validated / Rejected）。'],
-  ['11 · 常见错误处理', '播报没声音：先检查设备没静音、页面保持打开；到账没自动入账：核对金额是否与应付完全一致；登录被锁：等 5 分钟；二维码导入失败：换一张更清晰、正对无反光的照片。'],
+  ['11 · 常见错误处理', '播报没声音：先检查设备没静音、页面保持打开；到账未同步：在银行核实付款凭证后再确认本单；登录被锁：等 5 分钟；二维码导入失败：换一张更清晰、正对无反光的照片。'],
 ];
 function renderTraining() {
   const box = $('training-lessons');
@@ -2079,7 +2138,13 @@ function onScanCode(code) {
   const now = Date.now();
   if (code === lastScanCode && now - lastScanAt < 1600) return;
   lastScanCode = code; lastScanAt = now;
-  const p = products.find((x) => x.barcode === code || x.sku === code);
+  const exact = products.filter(p => p.barcode === code);
+  const equivalent = !exact.length && /^(0\d{12}|\d{12})$/.test(code)
+    ? products.filter(p => p.barcode === (code.length === 12 ? '0' + code : code.slice(1)))
+    : [];
+  const matched = exact.length ? exact : equivalent.length ? equivalent : products.filter(p => p.sku === code);
+  if (matched.length > 1) { toast('多个商品使用相同编码，请搜索选择'); return; }
+  const p = matched[0];
   if (!p) { toast('未找到商品 / Product not found：' + code); return; }
   const before = cart.get(p.id) ? cart.get(p.id).qty : 0;
   addToCart(p);
@@ -2393,8 +2458,13 @@ async function commitDraftFlow() {
   if (warnings.length &&
       !confirm('有以下警告，仍要入库？\n' + warnings.join('\n'))) return;
   try {
-    await saveDraft();
-    const fresh = await api('/api/purchase-drafts/' + draftState.id);
+    const draftId = draftState.id;
+    const url = '/api/purchase-drafts/' + draftId;
+    let fresh = await api(url);
+    if (fresh.draft.status === 'draft') {
+      await saveDraft();
+      fresh = await api(url);
+    }
     const aliases = {};
     (fresh.draft.lines || []).forEach((ln, i) => {
       const st = draftState.lines[i];
@@ -2408,7 +2478,7 @@ async function commitDraftFlow() {
       }
     });
     const doCommit = (extra) => api(
-      '/api/purchase-drafts/' + draftState.id + '/commit', {
+      url + '/commit', {
         method: 'POST',
         body: JSON.stringify(Object.assign({ aliases }, extra || {})),
       });
@@ -2502,7 +2572,6 @@ function init() {
   $('co-customer').addEventListener('change', onCoCustomer);
   $('co-phone').addEventListener('input', () => { /* typed phone wins */ });
   document.querySelectorAll('.dmbtn').forEach((b) => b.onclick = () => {
-    stopAuto();
     depositMethod = b.dataset.dm;
     document.querySelectorAll('.dmbtn').forEach((x) =>
       x.classList.toggle('active', x === b));
@@ -2546,7 +2615,6 @@ function init() {
     }
   });
   document.querySelectorAll('.pm').forEach((b) => b.onclick = () => {
-    stopAuto();
     payMethod = b.dataset.method;
     document.querySelectorAll('.pm').forEach((x) =>
       x.classList.toggle('active', x === b));
@@ -2580,12 +2648,8 @@ function init() {
     el.dataset.touched = '1';
     updateChange();
   });
-  $('pay-confirm').onclick = () => {
-    if (autoPayment && !autoPayment.claimed) { toast('正在核对到账，请稍候'); return; }
-    confirmSale(autoPayment);
-  };
+  $('pay-confirm').onclick = confirmSale;
   document.querySelectorAll('.modal-x').forEach((b) => b.onclick = () => {
-    if (b.dataset.close === 'checkout-modal') stopAuto();
     $(b.dataset.close).classList.add('hidden');
   });
   $('prod-search').addEventListener('input', renderProducts);
@@ -2846,12 +2910,10 @@ function qrSvgSafe(text, size) {
   try { return window.qrSvg(text, size); } catch (_) { return ''; }
 }
 
-/* ---------------- payments: live broadcast + auto-settle (M2) -------- */
+/* ---------------- payment announcements ------------------------------- */
 let ws = null;
 let wsRetry = null;
 let handledRefs = new Set();
-let autoTimer = null;
-let autoPayment = null;
 let catalogReloadTimer = null;
 
 function speechTextForCents(cents) {
@@ -2953,95 +3015,31 @@ function handlePayment(p) {
   clearTimeout(banner._h);
   banner._h = setTimeout(() => banner.classList.add('hidden'), 6000);
   if (!$('tab-payments').classList.contains('hidden')) loadPayments();
-  // Auto-settle: checkout open, exact-amount match on the DuitNow due —
-  // or on a credit deposit being collected by DuitNow.
-  if (!autoPayment && paymentMatchesCheckout(p)) {
-    startAuto(p, $(payMethod === 'CREDIT' ? 'credit-auto' : 'pay-auto'));
-  }
 }
 
-function paymentMatchesCheckout(payment) {
-  if (pendingCheckout || settings.training_mode === '1' || !cart.size ||
-      $('checkout-modal').classList.contains('hidden')) return false;
-  const due = payMethod === 'DUITNOW' ? cartTotals().total :
-    payMethod === 'CREDIT' && depositMethod === 'DUITNOW' ? creditDepositCents() : 0;
-  return due > 0 && payment.amount_cents === due;
-}
-
-async function startAuto(p, box) {
-  const payment = { ...p, claimed: false };
-  autoPayment = payment;
-  // Claim the ref on the server first: with several tills open, only the
-  // first device to claim may auto-settle this arrival — the rest are
-  // told it is already being handled, so one payment can never post
-  // the same sale twice.
-  try {
-    const c = await api('/api/payments/claim', {
-      method: 'POST', body: JSON.stringify({ ref_no: p.ref_no }),
-    });
-    if (!c.claimed) {
-      if (autoPayment !== payment) return;
-      stopAuto();
-      const note = $('pay-qr-note');
-      if (note) note.textContent =
-        '这笔到账已在其他设备处理 / Already handled on another device.';
-      return;
-    }
-    if (autoPayment !== payment || !paymentMatchesCheckout(payment)) {
-      releasePayment(p.ref_no);
-      if (autoPayment === payment) stopAuto();
-      return;
-    }
-  } catch (_) {
-    if (autoPayment === payment) {
-      stopAuto();
-      releasePayment(p.ref_no);
-      toast('无法自动核对到账，请手动核实付款');
-    }
-    return;
+async function verifyBankPayment(amount) {
+  const choice = await uiChoose('核对 DuitNow 实收 ' + fmt(amount), [
+    { label: '输入顾客付款凭证的流水号', value: 'bank' },
+    { label: '银行尚未同步，已人工核实', value: 'manual' },
+  ], '请核对付款凭证、实际到账和本单金额。相同金额可能属于不同订单。');
+  if (choice === 'manual') {
+    return confirm('确认已从银行核实本单实收 ' + fmt(amount) + '？') ? '' : null;
   }
-  payment.claimed = true;
-  let remain = 5;
-  box = box || $('pay-auto');
-  const draw = () => {
-    box.innerHTML = '✅ 已到账 ' + fmt(p.amount_cents) + ' · 与应付一致 · ' +
-      remain + ' 秒后自动入账' +
-      '<div class="rowb"><button id="auto-now">立即入账</button>' +
-      '<button id="auto-no">不是这单</button></div>';
-    $('auto-now').onclick = () => confirmSale(payment);
-    $('auto-no').onclick = () => {
-      stopAuto();
-      $('pay-qr-note').textContent = '已忽略这笔到账，请核对后再确认收款。';
-    };
-  };
-  draw();
-  box.classList.remove('hidden');
-  autoTimer = setInterval(() => {
-    remain -= 1;
-    if (remain <= 0) {
-      clearInterval(autoTimer);
-      autoTimer = null;
-      confirmSale(payment);
-      return;
-    }
-    draw();
-  }, 1000);
+  if (choice !== 'bank') return null;
+  const entered = await uiPrompt('输入本单银行流水号', '');
+  if (!entered?.trim() || !session || $('checkout-modal').classList.contains('hidden')) return null;
+  const ref = entered.trim();
+  const claim = await api('/api/payments/claim', {
+    method: 'POST', body: JSON.stringify({ ref_no: ref, amount_cents: amount }),
+  });
+  if (!claim.claimed) throw new Error('此流水已入账或正在其他设备处理');
+  return ref;
 }
 
 function releasePayment(ref) {
   api('/api/payments/release', {
     method: 'POST', body: JSON.stringify({ ref_no: ref }),
   }).catch(() => {});
-}
-
-function stopAuto(release = true) {
-  if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
-  if (release && autoPayment?.claimed) releasePayment(autoPayment.ref_no);
-  autoPayment = null;
-  const box = $('pay-auto');
-  if (box) { box.classList.add('hidden'); box.innerHTML = ''; }
-  const cbox = $('credit-auto');
-  if (cbox) { cbox.classList.add('hidden'); cbox.innerHTML = ''; }
 }
 
 /* ---------------- payments page ---------------- */
@@ -3094,6 +3092,7 @@ async function loadHeldCount() {
 }
 
 async function holdCart() {
+  if (heldReceipt) { await finishHeldPickup(); return; }
   if (pendingCheckout) { openCheckout(); return; }
   if (!cart.size) { toast('购物车是空的'); return; }
   const payload = { items: [], discount_cents: cartTotals().discount };
@@ -3135,10 +3134,11 @@ function openHeld() {
       '<span class="amt">' + fmt(Math.max(0, total)) + '</span>';
     const resume = document.createElement('button');
     resume.className = 'replay';
-    resume.textContent = '取回';
+    resume.textContent = h.reserved ? '继续取回' : '取回';
     resume.onclick = () => resumeHeld(h);
     const del = document.createElement('button');
     del.className = 'replay';
+    del.disabled = !!h.reserved;
     del.textContent = '删';
     del.onclick = async () => {
       if (!confirm('删除挂单 ' + h.hold_no + '？')) return;
@@ -3155,14 +3155,56 @@ function openHeld() {
   $('held-modal').classList.remove('hidden');
 }
 
+let heldReceipt = null;
+let heldBusy = false;
+
+async function finishHeldPickup() {
+  if (!heldReceipt) return true;
+  const receipt = heldReceipt;
+  if (!saveCart()) { toast('本机无法保存购物车，挂单保留在服务器'); return false; }
+  try {
+    await api('/api/held/' + receipt.id + '/ack?client_ref=' + encodeURIComponent(receipt.ref),
+      { method: 'POST' });
+    if (heldReceipt !== receipt || !session) return false;
+    pendingRequest('held:' + receipt.id, null);
+    heldReceipt = null;
+    renderCart();
+    loadHeldCount();
+    return true;
+  } catch (e) {
+    if (heldReceipt === receipt && e.status === 409) {
+      pendingRequest('held:' + receipt.id, null);
+      heldReceipt = null;
+      cart.clear();
+      $('cart-discount').value = '0';
+      renderCart();
+      loadHeldCount();
+      toast(e.message);
+    } else toast('取单结果待确认，联网后点击结账重试');
+    return false;
+  }
+}
+
 async function resumeHeld(h) {
+  if (heldBusy) return;
+  heldBusy = true;
+  try { await pickupHeld(h); } finally { heldBusy = false; }
+}
+
+async function pickupHeld(h) {
+  if (heldReceipt) { await finishHeldPickup(); return; }
   if (pendingCheckout) { openCheckout(); return; }
   if (cart.size && !confirm('购物车已有商品，取回挂单将替换它，继续？')) return;
+  const signedInAs = session.user.username;
+  const key = 'held:' + h.id;
+  const ref = pendingRequest(key) || pendingRequest(key, newRequestRef());
   let payload = (h && h.payload) || {};
   try {
-    const d = await api('/api/held/' + h.id + '/consume', { method: 'POST' });
+    const d = await api('/api/held/' + h.id + '/consume?client_ref=' + encodeURIComponent(ref),
+      { method: 'POST' });
     payload = (d.item && d.item.payload) || payload;
   } catch (e) { toast('取单失败：' + e.message); return; }
+  if (session?.user.username !== signedInAs) return;
   cart.clear();
   (payload.items || []).forEach((it) => {
     const pid = parseInt(it.product_id, 10);
@@ -3176,10 +3218,10 @@ async function resumeHeld(h) {
   });
   $('cart-discount').value = ((payload.discount_cents || 0) / 100).toFixed(2);
   $('cart-discount').dataset.audited = String(payload.discount_cents || 0);
+  heldReceipt = { id: h.id, ref };
   $('held-modal').classList.add('hidden');
   renderCart();
-  loadHeldCount();
-  toast('已取回挂单 ' + h.hold_no);
+  if (await finishHeldPickup()) toast('已取回挂单 ' + h.hold_no);
 }
 
 /* ---------------- customers + credit (P2) ---------------- */
@@ -3218,12 +3260,12 @@ function onCoCustomer() {
   const sel = $('co-customer');
   const c = customers.find((x) => String(x.id) === sel.value);
   const phoneEl = $('co-phone');
+  const previous = phoneEl.dataset.customerId || '';
+  if (previous !== sel.value) {
+    phoneEl.value = c?.phone || '';
+    phoneEl.dataset.customerId = sel.value;
+  }
   if (c) {
-    // only overwrite a phone the cashier has not typed over themselves
-    if (!phoneEl.value || phoneEl.dataset.auto === phoneEl.value) {
-      phoneEl.value = c.phone || '';
-      phoneEl.dataset.auto = phoneEl.value;
-    }
     const out = custOutstanding[c.id] || 0;
     $('co-outstanding').textContent = out > 0
       ? '⚠ 赊账未结 / Outstanding: ' + fmt(out) : '';
@@ -3240,7 +3282,6 @@ function updateCreditDue() {
   const { raw } = cartTotals();
   const dep = creditDepositCents();
   $('credit-due').textContent = fmt(Math.max(0, raw - dep));
-  if (autoPayment && !paymentMatchesCheckout(autoPayment)) stopAuto();
   renderCreditQr();
 }
 function renderCreditQr() {
@@ -3418,15 +3459,15 @@ function pickProductImage(file) {
 const METHOD_LABEL = { CASH: '现金', DUITNOW: 'DuitNow QR', CARD: '刷卡', CREDIT: '赊账' };
 let repRange = 'today';
 
-function localDateStr(d) { return d.toLocaleDateString('sv-SE'); }
+function localDateStr(d) { return d.toLocaleDateString('sv-SE', { timeZone: 'Asia/Kuala_Lumpur' }); }
 
 function rangeDates() {
   const now = new Date();
   const today = localDateStr(now);
   if (repRange === 'week') {
-    const monday = new Date(now);
-    monday.setDate(now.getDate() - ((now.getDay() + 6) % 7));
-    return [localDateStr(monday), today];
+    const monday = new Date(today + 'T00:00:00Z');
+    monday.setUTCDate(monday.getUTCDate() - ((monday.getUTCDay() + 6) % 7));
+    return [monday.toISOString().slice(0, 10), today];
   }
   if (repRange === 'month') {
     return [today.slice(0, 8) + '01', today];
@@ -3471,6 +3512,8 @@ function renderClosingResult(c) {
   });
   html += '<div class="row total"><span>全日总计</span><b>' + fmt(c.grand_total_cents) + '</b></div>';
   html += '<div class="row"><span>现金应有</span><span>' + fmt(c.cash_expected_cents) + '</span></div>';
+  const refunded = c.cash_breakdown_cents?.refunds_cash || 0;
+  if (refunded) html += '<div class="row"><span>现金退款</span><span>' + fmt(refunded) + '</span></div>';
   if (c.cash_counted_cents !== null && c.cash_counted_cents !== undefined) {
     const diff = c.cash_diff_cents;
     html += '<div class="row"><span>现金盘点</span><span>' + fmt(c.cash_counted_cents) +
@@ -3794,6 +3837,11 @@ function purTotal() {
 }
 
 async function openPurchase() {
+  if (purchaseBusy) return;
+  if (showPurchaseRetry()) {
+    $('purchase-modal').classList.remove('hidden');
+    return;
+  }
   await loadSuppliers().catch(() => {});
   fillSupplierSelect($('pur-supplier'));
   $('pur-invoice').value = '';
@@ -3809,7 +3857,31 @@ async function openPurchase() {
   $('purchase-modal').classList.remove('hidden');
 }
 
+let purchaseBusy = false;
+
+function showPurchaseRetry() {
+  const pending = pendingRequest('purchase');
+  $('pur-fields').classList.toggle('hidden', !!pending);
+  $('pur-retry').classList.toggle('hidden', !pending);
+  $('pur-save').textContent = pending ? '重试原采购' : '确认入货（库存增加）';
+  if (pending) {
+    $('pur-retry').textContent = '采购结果待确认 · ' +
+      (pending.invoice_no ? pending.invoice_no + ' · ' : '') + pending.items.length + ' 行明细';
+  }
+  return !!pending;
+}
+
 async function savePurchase() {
+  if (purchaseBusy || !session) return;
+  purchaseBusy = true;
+  $('pur-save').disabled = true;
+  try { await submitPurchase(); }
+  finally { purchaseBusy = false; $('pur-save').disabled = false; }
+}
+
+async function submitPurchase() {
+  const pending = pendingRequest('purchase');
+  if (pending) { await postPurchase(pending); return; }
   const items = [];
   document.querySelectorAll('.pur-line').forEach((row) => {
     const qty = parseFloat(row.querySelector('.pur-qty').value || '0');
@@ -3821,27 +3893,44 @@ async function savePurchase() {
     });
   });
   if (!items.length) { toast('请至少加一行采购明细'); return; }
+  const f = purFeesCents();
+  const body = pendingRequest('purchase', {
+    supplier_id: $('pur-supplier').value ? parseInt($('pur-supplier').value) : null,
+    invoice_no: $('pur-invoice').value.trim(),
+    invoice_date: $('pur-date').value || '',
+    discount_cents: f.discount, tax_cents: f.tax,
+    delivery_fee_cents: f.delivery, other_fee_cents: f.other,
+    items, client_ref: newRequestRef(),
+  });
+  showPurchaseRetry();
+  await postPurchase(body);
+}
+
+async function postPurchase(body) {
+  const owner = session.user.username;
+  let d;
   try {
-    const d = await api('/api/purchases', {
-      method: 'POST',
-      body: JSON.stringify({
-        supplier_id: $('pur-supplier').value ? parseInt($('pur-supplier').value) : null,
-        invoice_no: $('pur-invoice').value.trim(),
-        invoice_date: $('pur-date').value || '',
-        discount_cents: purFeesCents().discount,
-        tax_cents: purFeesCents().tax,
-        delivery_fee_cents: purFeesCents().delivery,
-        other_fee_cents: purFeesCents().other,
-        items,
-      }),
-    });
-    $('purchase-modal').classList.add('hidden');
-    toast('已入货 ✅ 总计 ' + fmt(d.total_cents));
-    showCostAlerts(d.cost_alerts);
+    d = await api('/api/purchases', { method: 'POST', body: JSON.stringify(body) });
+    if (!d?.id) throw new Error('未收到采购结果');
+  } catch (e) {
+    if (session?.user.username !== owner) return;
+    if (requestRejected(e)) {
+      pendingRequest('purchase', null);
+      showPurchaseRetry();
+      toast('入货失败：' + e.message);
+    } else toast('采购结果待确认，请重试原采购');
+    return;
+  }
+  if (session?.user.username !== owner) return;
+  pendingRequest('purchase', null);
+  $('purchase-modal').classList.add('hidden');
+  toast('已入货 ✅ 总计 ' + fmt(d.total_cents));
+  showCostAlerts(d.cost_alerts);
+  try {
     await loadCatalog();
     renderPos();
-    loadPurchasesPage();
-  } catch (e) { toast('入货失败：' + e.message); }
+  } catch (_) { /* purchase is already recorded */ }
+  loadPurchasesPage();
 }
 
 
@@ -4171,8 +4260,28 @@ function ean13Svg(code) {
 }
 function barcodeSvg(code) {
   if (isValidEan13(code)) return ean13Svg(code);
-  const clean = String(code).toUpperCase().replace(/[^0-9A-Z\-. $/+%]/g, '');
-  return clean ? code39Svg(clean) : '';
+  if (isCode39(code)) return code39Svg(code);
+  return labelQr(code)?.createSvgTag({ cellSize: 4, margin: 16, scalable: true }) || '';
+}
+
+function isCode39(code) {
+  return /^[0-9A-Z\-. $/+%]+$/.test(code);
+}
+
+function labelQr(code) {
+  if (!code) return null;
+  const encoder = qrcode.stringToBytes;
+  try {
+    qrcode.stringToBytes = text => Array.from(new TextEncoder().encode(text));
+    const qr = qrcode(0, 'M');
+    qr.addData(code);
+    qr.make();
+    return qr;
+  } catch (_) {
+    return null;
+  } finally {
+    qrcode.stringToBytes = encoder;
+  }
 }
 /* Original label spec: barcode + human-readable code + product name.
    No price on the label. */
@@ -4189,15 +4298,6 @@ function printLabelsHtml(html) {
 }
 /* ---------------- barcode labels PDF (A4, 3 per row x 6 rows) ---------------- */
 function drawLabelCell(ctx, x, y, w, h, name, code) {
-  const svg = barcodeSvg(code);
-  if (!svg) return false;
-  const vb = /viewBox="0 0 (\d+(?:\.\d+)?)/.exec(svg);
-  const vbW = vb ? parseFloat(vb[1]) : 111;
-  const rects = [];
-  const re = /<rect x="(\d+(?:\.\d+)?)"[^>]*?width="(\d+(?:\.\d+)?)"/g;
-  let m;
-  while ((m = re.exec(svg))) rects.push([parseFloat(m[1]), parseFloat(m[2])]);
-  if (!rects.length) return false;
   ctx.strokeStyle = '#000';
   ctx.lineWidth = 2;
   ctx.strokeRect(x + 3, y + 3, w - 6, h - 6);
@@ -4205,10 +4305,27 @@ function drawLabelCell(ctx, x, y, w, h, name, code) {
   const barH = h * 0.34;
   const blockH = barH + 14 + 36 + 8 + 36;
   let cy = y + (h - blockH) / 2;
-  const bx = x + (w - barW) / 2;
-  const scale = barW / vbW;
   ctx.fillStyle = '#000';
-  rects.forEach((r) => ctx.fillRect(bx + r[0] * scale, cy, Math.max(1, r[1] * scale), barH));
+  if (isValidEan13(code) || isCode39(code)) {
+    const svg = barcodeSvg(code);
+    const width = Number(/viewBox="0 0 (\d+)/.exec(svg)[1]);
+    const scale = barW / width;
+    const bx = x + (w - barW) / 2;
+    for (const m of svg.matchAll(/<rect x="(\d+)"[^>]*?width="(\d+)"/g)) {
+      ctx.fillRect(bx + Number(m[1]) * scale, cy, Math.max(1, Number(m[2]) * scale), barH);
+    }
+  } else {
+    const qr = labelQr(code);
+    if (!qr) return false;
+    const count = qr.getModuleCount();
+    const size = Math.max(1, Math.floor(barH / (count + 8)));
+    const bx = x + (w - count * size) / 2;
+    for (let row = 0; row < count; row++) {
+      for (let col = 0; col < count; col++) {
+        if (qr.isDark(row, col)) ctx.fillRect(bx + col * size, cy + (row + 4) * size, size, size);
+      }
+    }
+  }
   cy += barH + 14;
   ctx.textAlign = 'center';
   try { ctx.letterSpacing = '3px'; } catch (_) {}
@@ -4382,7 +4499,7 @@ function printReceipt() {
       esc(renderReceiptLines(s, items).join('\n')) + '</pre>';
   }
   const payload = (settings.duitnow_qr_payload || '').trim();
-  if (settings.receipt_show_duitnow_qr === '1' && payload &&
+  if (!s.is_training && !s.is_void && settings.receipt_show_duitnow_qr === '1' && payload &&
       typeof emvIsValid === 'function' && emvIsValid(payload)) {
     html += '<div class="c">' + qrSvgSafe(payload, 4) +
       '</div><div class="c">DuitNow 扫码付款</div>';
