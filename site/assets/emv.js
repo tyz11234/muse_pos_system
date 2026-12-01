@@ -43,13 +43,18 @@ function emvBuildDynamic(payload, amountCents) {
   var tags = emvParse(payload);
   var amount = (amountCents / 100).toFixed(2);
   var out = '', wrote = false;
+  var hasAmount = tags.some(function (tag) { return tag[0] === '54'; });
   for (var k = 0; k < tags.length; k++) {
     var tag = tags[k][0], value = tags[k][1];
     if (tag === '63') continue;
     if (tag === '01') value = '12';
-    if (tag === '54') { value = amount; wrote = true; }
+    if (tag === '54') {
+      if (wrote) continue;
+      value = amount;
+      wrote = true;
+    }
     out += tag + ('0' + value.length).slice(-2) + value;
-    if (tag === '53' && !wrote) {
+    if (tag === '53' && !hasAmount && !wrote) {
       out += '54' + ('0' + amount.length).slice(-2) + amount;
       wrote = true;
     }
