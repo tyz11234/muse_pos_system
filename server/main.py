@@ -261,10 +261,19 @@ def verify_pin(pin, salt_b64, hash_b64):
 
 
 def seed(c):
+    admin_pin = os.environ.get("POS2_ADMIN_PIN", "")
+    staff_pin = os.environ.get("POS2_STAFF_PIN", "")
+    for name, pin in (("POS2_ADMIN_PIN", admin_pin), ("POS2_STAFF_PIN", staff_pin)):
+        if name == "POS2_STAFF_PIN" and not pin:
+            continue
+        if not (pin.isascii() and pin.isdigit() and 6 <= len(pin) <= 12):
+            raise RuntimeError(f"Set {name} to a 6–12 digit PIN before creating a new database")
     for username, display, role, pin in (
-        ("admin", "管理员", "ADMIN", "888888"),
-        ("staff", "员工", "STAFF", "666666"),
+        ("admin", "管理员", "ADMIN", admin_pin),
+        ("staff", "员工", "STAFF", staff_pin),
     ):
+        if not pin:
+            continue
         salt, h = hash_pin(pin)
         c.execute(
             "INSERT INTO users(username,display_name,role,pin_salt,pin_hash,created_at)"
@@ -409,9 +418,7 @@ def _login_lock_key(req, username):
     # Lock per (source, username): five wrong PINs from one device must
     # not lock the admin out of every other till, and probing unknown
     # usernames must not grow the table without bound.
-    xff = req.headers.get("x-forwarded-for", "")
-    src = xff.split(",")[0].strip() if xff else (
-        req.client.host if req.client else "?")
+    src = req.client.host if req.client else "?"
     return src + "|" + username
 
 
@@ -632,7 +639,8 @@ def list_products(authorization: str = Header(default=""), search: str = "",
                   category: int = 0, include_inactive: int = 0):
     user = current_user(authorization)
     sql = "SELECT p.*, cat.name category_name," \
-          " (SELECT 1 FROM product_images pi WHERE pi.product_id=p.id) has_image" \
+          " (SELECT 1 FROM product_images pi WHERE pi.product_id=p.id) has_image," \
+          " (SELECT COALESCE(MAX(id),0) FROM stock_moves WHERE product_id=p.id) stock_revision" \
           " FROM products p" \
           " LEFT JOIN categories cat ON cat.id=p.category_id WHERE 1=1"
     args = []
@@ -681,8 +689,9 @@ async def upsert_product(req: Request, authorization: str = Header(default="")):
                 raise HTTPException(400, f"{field} must be >= 0")
     if body.get("stocktake") is not None:
         try:
-            if float(body["stocktake"]) < 0:
-                raise HTTPException(400, "stocktake must be >= 0")
+            count = float(body["stocktake"])
+            if not math.isfinite(count) or count < 0:
+                raise HTTPException(400, "stocktake must be a finite non-negative number")
         except (TypeError, ValueError):
             raise HTTPException(400, "stocktake must be a number")
     if body.get("reorder_level") is not None:
@@ -692,6 +701,7 @@ async def upsert_product(req: Request, authorization: str = Header(default="")):
         except (TypeError, ValueError):
             raise HTTPException(400, "reorder_level must be a number")
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         bc_in = str(body.get("barcode", "")).strip()
         if bc_in:
             clash = c.execute(
@@ -706,6 +716,8 @@ async def upsert_product(req: Request, authorization: str = Header(default="")):
             old = c.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
             if not old:
                 raise HTTPException(404, "product not found")
+            if body.get("stocktake") is not None:
+                _check_stocktake(c, old, body)
             c.execute(
                 "UPDATE products SET sku=?,barcode=?,name=?,name_en=?,"
                 "category_id=?,price_cents=?,cost_cents=?,unit=?,is_active=?,"
@@ -751,6 +763,41 @@ async def upsert_product(req: Request, authorization: str = Header(default="")):
                 )
     push_event({"type": "catalog"})
     return {"ok": True, "id": pid}
+
+
+def _check_stocktake(c, product, body):
+    if "stock_revision" not in body:
+        return
+    revision = c.execute(
+        "SELECT COALESCE(MAX(id),0) FROM stock_moves WHERE product_id=?",
+        (product["id"],)).fetchone()[0]
+    if revision != body["stock_revision"] or product["stock_qty"] != body.get("expected_stock_qty"):
+        raise HTTPException(409, "库存已变动，请刷新并重新盘点")
+
+
+@app.post("/api/products/{pid}/stocktake")
+async def stocktake_product(pid: int, req: Request, authorization: str = Header(default="")):
+    user = current_user(authorization)
+    require_admin(user)
+    body = await req.json()
+    try:
+        quantity = float(body["stocktake"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(400, "实盘数量无效")
+    if not math.isfinite(quantity) or quantity < 0 or "stock_revision" not in body:
+        raise HTTPException(400, "实盘数量或库存版本无效")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        product = c.execute("SELECT * FROM products WHERE id=? AND is_active=1", (pid,)).fetchone()
+        if not product:
+            raise HTTPException(404, "商品不存在或已停用")
+        _check_stocktake(c, product, body)
+        c.execute("UPDATE products SET stock_qty=? WHERE id=?", (quantity, pid))
+        c.execute("INSERT INTO stock_moves(product_id,delta,qty_after,reason,ref,created_at)"
+                  " VALUES(?,?,?,?,?,?)",
+                  (pid, quantity - product["stock_qty"], quantity, "stocktake", user["username"], now_iso()))
+    push_event({"type": "catalog"})
+    return {"ok": True}
 
 
 # ------------------------------------------------- product import ----
@@ -885,11 +932,11 @@ async def import_confirm(req: Request, authorization: str = Header(default="")):
                 cat_id = cat_cache[cat_name]
             cur = c.execute(
                 "INSERT INTO products(sku,barcode,name,name_en,category_id,"
-                "price_cents,cost_cents,stock_qty,unit,reorder_level,updated_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "price_cents,cost_cents,stock_qty,unit,reorder_level,updated_at,is_active)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (str(r.get("sku", "")), bc, name, str(r.get("name_en", "")),
                  cat_id, price, cost, stock,
-                 str(r.get("unit", "") or "pcs"), 0, now_iso()),
+                 str(r.get("unit", "") or "pcs"), 0, now_iso(), int(bool(r.get("is_active", True)))),
             )
             pid = cur.lastrowid
             if stock:
@@ -900,6 +947,8 @@ async def import_confirm(req: Request, authorization: str = Header(default="")):
                 )
             created.append({"id": pid, "name": name, "barcode": bc,
                             "generated": generated})
+    if created:
+        push_event({"type": "catalog"})
     return {"ok": True, "created": created, "skipped": skipped,
             "created_count": len(created), "skipped_count": len(skipped)}
 
@@ -998,6 +1047,8 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
             if not math.isfinite(qty) or qty <= 0 or qty > 1000000:
                 raise HTTPException(400, "qty out of range")
             price = int(p["price_cents"])
+            if "expected_price_cents" in it and it["expected_price_cents"] != price:
+                raise HTTPException(409, "商品售价已变动，请核对金额后重新结账")
             line_total = _line_total(price, qty)
             ld = _int_or_400(it.get("discount_cents", 0), "discount_cents")
             if ld < 0 or ld > line_total:
@@ -1026,7 +1077,7 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
         if method == "CREDIT" and not body.get("customer_id"):
             raise HTTPException(400, "赊账必须选择客户")
         cust_name = None
-        cust_phone = None
+        cust_phone = str(body.get("customer_phone") or "").strip() or None
         if body.get("customer_id") is not None:
             cu = c.execute(
                 "SELECT id, name, phone FROM customers WHERE id=?"
@@ -1035,7 +1086,9 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
             if not cu:
                 raise HTTPException(400, "customer not found")
             cust_name = cu["name"]
-            cust_phone = str(body.get("customer_phone") or cu["phone"] or "")
+            cust_phone = cust_phone or cu["phone"] or None
+        if "expected_total_cents" in body and body["expected_total_cents"] != total:
+            raise HTTPException(409, "应收金额已变动，请重新核对后结账")
         # Large discounts need a supervisor's PIN, verified here on the
         # server (any active ADMIN) — the client-side prompt alone would
         # be theatre. Threshold is a setting; default RM50.
@@ -1075,6 +1128,8 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
                 raise HTTPException(400, "deposit exceeds total")
         elif paid < total:
             raise HTTPException(400, "收款不足")
+        elif method in ("CARD", "DUITNOW") and paid != total:
+            raise HTTPException(409, "实收与应收金额不一致，请核对付款")
         change = max(0, paid - total) if method == "CASH" else 0
         deposit_method = None
         if method == "CREDIT":
@@ -1090,6 +1145,8 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
         if bank_ref:
             claim = _active_payment_claim(c, bank_ref)
             if claim or body.get("bank_claimed"):
+                if body.get("bank_verified") is not True:
+                    raise HTTPException(409, "请更新收银页面，并由收银员核对银行流水")
                 if not claim or claim["session_key"] != _claim_session(authorization):
                     raise HTTPException(409, "到账认领已失效，请重新核对付款")
                 due = paid if method == "CREDIT" and deposit_method == "DUITNOW" else (
@@ -1202,13 +1259,29 @@ def list_sales(authorization: str = Header(default=""), date: str = "",
 
 @app.get("/api/sales/{sale_id}")
 def get_sale(sale_id: int, authorization: str = Header(default="")):
-    current_user(authorization)
+    user = current_user(authorization)
     with db() as c:
         sale = c.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
         if not sale:
             raise HTTPException(404, "sale not found")
         items = c.execute("SELECT * FROM sale_items WHERE sale_id=?", (sale_id,)).fetchall()
-    return {"ok": True, "sale": dict(sale), "items": [dict(r) for r in items]}
+        refund_amounts = {}
+        if not sale["is_void"] and not sale["is_training"]:
+            if sale["method"] == "CREDIT":
+                refund_amounts = {r["method"]: r["total"] for r in c.execute(
+                    "SELECT method,SUM(amount_cents) total FROM credit_payments WHERE sale_id=? GROUP BY method",
+                    (sale_id,))}
+                deposit = sale["paid_cents"] - sum(refund_amounts.values())
+                if deposit > 0:
+                    method = sale["deposit_method"] or "CASH"
+                    refund_amounts[method] = refund_amounts.get(method, 0) + deposit
+            elif sale["paid_cents"] > sale["change_cents"]:
+                refund_amounts[sale["method"]] = sale["paid_cents"] - sale["change_cents"]
+    sale_items = [dict(row) for row in items]
+    if user["role"] != "ADMIN":
+        for item in sale_items:
+            item.pop("unit_cost_cents", None)
+    return {"ok": True, "sale": dict(sale), "items": sale_items, "refund_amounts": refund_amounts}
 
 
 @app.post("/api/sales/{sale_id}/void")
@@ -1217,23 +1290,31 @@ async def void_sale(sale_id: int, req: Request,
     user = current_user(authorization)
     require_admin(user)
     note = "void"
+    refunded = False
+    refund_amount = None
     try:
         vbody = await req.json()
-        if isinstance(vbody, dict) and str(vbody.get("note", "")).strip():
-            note = str(vbody["note"]).strip()[:200]
+        if isinstance(vbody, dict):
+            note = str(vbody.get("note") or "void").strip()[:200]
+            refunded = vbody.get("refund_confirmed") is True
+            refund_amount = vbody.get("refund_cents")
     except Exception:
         pass
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         sale = c.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
         if not sale:
             raise HTTPException(404, "sale not found")
         if sale["is_void"]:
             raise HTTPException(400, "already void")
-        # Original-parity: an admin may void any sale with a note; stock
-        # is restored below and any credit repayment rows stay on record.
+        refund_required = not sale["is_training"] and sale["paid_cents"] > sale["change_cents"]
+        if refund_required and not refunded:
+            raise HTTPException(409, "请确认已按原付款方式退回全部已收金额")
+        if refund_required and refund_amount != sale["paid_cents"] - sale["change_cents"]:
+            raise HTTPException(409, "已收金额已变化，请重新打开小票核对退款")
         c.execute("UPDATE sales SET is_void=1, void_note=?, void_by=?,"
-                  " void_at=? WHERE id=?",
-                  (note, user["username"], now_iso(), sale_id))
+                  " void_at=?, refund_recorded=? WHERE id=?",
+                  (note, user["username"], now_iso(), int(refund_required), sale_id))
         c.execute(
             "INSERT INTO audit_logs(occurred_at,username,role,action,module,"
             "product_id,product_name,context,old_value,new_value,reason)"
@@ -1256,6 +1337,7 @@ async def void_sale(sale_id: int, req: Request,
                     (it["product_id"], it["qty"], new_qty, "void",
                      sale["receipt_no"], now_iso()),
                 )
+    push_event({"type": "sale", "receipt_no": sale["receipt_no"]})
     return {"ok": True}
 
 
@@ -1403,9 +1485,10 @@ def _snapshot_db(tag):
     maintenance). Keeps the newest 10. Returns the path or None."""
     try:
         bdir = os.path.join(APP_DIR, "backups")
-        os.makedirs(bdir, exist_ok=True)
-        stamp = datetime.now(KL).strftime("%Y%m%d-%H%M%S")
+        os.makedirs(bdir, mode=0o700, exist_ok=True)
+        stamp = datetime.now(KL).strftime("%Y%m%d-%H%M%S-%f")
         dest = os.path.join(bdir, f"pos2-{tag}-{stamp}.db")
+        os.close(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         src_conn = sqlite3.connect(DB_PATH)
         dst_conn = sqlite3.connect(dest)
         try:
@@ -1413,8 +1496,9 @@ def _snapshot_db(tag):
         finally:
             dst_conn.close()
             src_conn.close()
-        files = sorted(glob.glob(os.path.join(bdir, "pos2-*.db")))
-        for f in files[:-10]:
+        files = sorted((f for f in glob.glob(os.path.join(bdir, "pos2-*.db")) if f != dest),
+                       key=os.path.getmtime, reverse=True)
+        for f in files[9:]:
             try:
                 os.remove(f)
             except OSError:
@@ -1458,7 +1542,7 @@ async def admin_wipe(req: Request, authorization: str = Header(default="")):
         _count(c, "sales", "SELECT COUNT(*) n FROM sales")
         _count(c, "purchases", "SELECT COUNT(*) n FROM purchases")
         _count(c, "stock_moves", "SELECT COUNT(*) n FROM stock_moves")
-        _count(c, "held_orders", "SELECT COUNT(*) n FROM held_orders")
+        _count(c, "held_orders", "SELECT COUNT(*) n FROM held_orders WHERE picked_at=0")
         _count(c, "daily_closings", "SELECT COUNT(*) n FROM daily_closings")
         _count(c, "audit", "SELECT COUNT(*) n FROM audit_logs")
         _count(c, "products", "SELECT COUNT(*) n FROM products")
@@ -1498,7 +1582,14 @@ async def admin_wipe(req: Request, authorization: str = Header(default="")):
             c.execute("DELETE FROM sales")
         if "sales" in cats or "payments" in cats:
             c.execute("DELETE FROM payment_claims")
+        if "payments" in cats:
+            _save_payment_cursor(c, 0)
         if "purchases" in cats:
+            c.execute("DELETE FROM purchase_draft_lines WHERE draft_id IN"
+                      " (SELECT id FROM purchase_drafts WHERE status='committed')")
+            c.execute("DELETE FROM purchase_drafts WHERE status='committed'")
+            c.execute("DELETE FROM purchase_audit_log WHERE purchase_id IS NOT NULL")
+            c.execute("UPDATE stock_moves SET purchase_id=NULL WHERE purchase_id IS NOT NULL")
             c.execute("DELETE FROM purchase_items")
             c.execute("DELETE FROM purchases")
         if "stock_moves" in cats:
@@ -1721,13 +1812,17 @@ async def commit_draft(draft_id: int, req: Request,
     except Exception:
         pass
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         d = c.execute("SELECT * FROM purchase_drafts WHERE id=?",
                       (draft_id,)).fetchone()
         if not d:
             raise HTTPException(404, "draft not found")
         if d["status"] == "committed" and d["committed_purchase_id"]:
-            return {"ok": True, "id": d["committed_purchase_id"],
-                    "idempotent": True}
+            existing = c.execute("SELECT id,purchase_no,total_cents FROM purchases WHERE id=?",
+                                 (d["committed_purchase_id"],)).fetchone()
+            if existing:
+                return {"ok": True, **dict(existing), "idempotent": True}
+            raise HTTPException(409, "此草稿关联的采购单已删除")
         lines = c.execute(
             "SELECT * FROM purchase_draft_lines WHERE draft_id=?"
             " ORDER BY sort_order, id", (draft_id,)).fetchall()
@@ -1746,6 +1841,8 @@ async def commit_draft(draft_id: int, req: Request,
                 raise HTTPException(400, "换算倍率无效：" + (ln["raw_product_name"] or ""))
             if ln["unit_cost_cents"] < 0:
                 raise HTTPException(400, "成本不能为负：" + (ln["raw_product_name"] or ""))
+            if ln["line_subtotal_cents"] < 0:
+                raise HTTPException(400, "采购行小计不能为负")
         inv = (d["invoice_no"] or "").strip()
         if inv:
             dup = c.execute(
@@ -1770,6 +1867,8 @@ async def commit_draft(draft_id: int, req: Request,
         # the recorded total is what the lines add up to; the OCR-read
         # invoice total is kept only as a cross-check in the audit log
         total = calc
+        if total < 0:
+            raise HTTPException(400, "采购总额不能为负")
         purchase_no = (
             f"PO-{_next_seq(c, 'purchases:PO-', 'purchases', 'purchase_no', 'PO-'):04d}")
         cur = c.execute(
@@ -1795,8 +1894,7 @@ async def commit_draft(draft_id: int, req: Request,
             stock_in = ln["quantity"] * conv
             unit_cost = int((Decimal(ln["unit_cost_cents"]) / Decimal(str(conv)))
                             .quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-            line_total = int((Decimal(str(stock_in)) * unit_cost)
-                             .quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            line_total = ln["line_subtotal_cents"]
             c.execute(
                 "INSERT INTO purchase_items(purchase_id,product_id,name,qty,"
                 "cost_cents,line_total_cents,prev_cost_cents,raw_qty,unit,"
@@ -1947,13 +2045,17 @@ def list_audit(authorization: str = Header(default=""),
 @app.get("/api/held")
 def list_held(authorization: str = Header(default="")):
     user = current_user(authorization)
+    claim_cutoff = time.time() - 600
     with db() as c:
         if user["role"] == "ADMIN":
-            rows = c.execute("SELECT * FROM held_orders ORDER BY id").fetchall()
+            rows = c.execute(
+                "SELECT * FROM held_orders WHERE picked_at=0 AND (claimed_at<=? OR claimed_by=?) ORDER BY id",
+                (claim_cutoff, user["username"])).fetchall()
         else:
             rows = c.execute(
-                "SELECT * FROM held_orders WHERE cashier=? ORDER BY id",
-                (user["username"],)).fetchall()
+                "SELECT * FROM held_orders WHERE cashier=? AND picked_at=0"
+                " AND (claimed_at<=? OR claimed_by=?) ORDER BY id",
+                (user["username"], claim_cutoff, user["username"])).fetchall()
         thr = c.execute(
             "SELECT value FROM settings WHERE key='hold_timeout_minutes'"
         ).fetchone()
@@ -1965,6 +2067,10 @@ def list_held(authorization: str = Header(default="")):
     items = []
     for r in rows:
         d = dict(r)
+        d["reserved"] = d.pop("claimed_at") > claim_cutoff
+        d.pop("claim_ref")
+        d.pop("claimed_by")
+        d.pop("picked_at")
         try:
             d["payload"] = json.loads(d.pop("payload_json"))
         except Exception:
@@ -2027,8 +2133,8 @@ def delete_held(held_id: int, authorization: str = Header(default="")):
     user = current_user(authorization)
     with db() as c:
         removed = c.execute(
-            "DELETE FROM held_orders WHERE id=? AND (cashier=? OR ?)",
-            (held_id, user["username"], user["role"] == "ADMIN"))
+            "DELETE FROM held_orders WHERE id=? AND picked_at=0 AND (cashier=? OR ?) AND claimed_at<=?",
+            (held_id, user["username"], user["role"] == "ADMIN", time.time() - 600))
         if not removed.rowcount:
             raise HTTPException(404, "挂单不存在")
     push_event({"type": "held"})
@@ -2036,23 +2142,49 @@ def delete_held(held_id: int, authorization: str = Header(default="")):
 
 
 @app.post("/api/held/{held_id}/consume")
-def consume_held(held_id: int, authorization: str = Header(default="")):
+def consume_held(held_id: int, authorization: str = Header(default=""), client_ref: str = ""):
     user = current_user(authorization)
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
         row = c.execute(
-            "SELECT * FROM held_orders WHERE id=? AND (cashier=? OR ?)",
+            "SELECT * FROM held_orders WHERE id=? AND picked_at=0 AND (cashier=? OR ?)",
             (held_id, user["username"], user["role"] == "ADMIN")).fetchone()
         if not row:
             raise HTTPException(404, "挂单不存在（可能已被其他设备取单）")
-        c.execute("DELETE FROM held_orders WHERE id=?", (held_id,))
+        if row["claimed_at"] > time.time() - 600 and (
+                not client_ref or row["claim_ref"] != client_ref or row["claimed_by"] != user["username"]):
+            raise HTTPException(409, "另一台设备正在取回这张挂单")
+        if client_ref:
+            c.execute("UPDATE held_orders SET claim_ref=?,claimed_by=?,claimed_at=? WHERE id=?",
+                      (client_ref, user["username"], time.time(), held_id))
+        else:
+            c.execute("UPDATE held_orders SET claim_ref='',claimed_by=?,picked_at=?,payload_json='{}' WHERE id=?",
+                      (user["username"], time.time(), held_id))
     push_event({"type": "held"})
     d = dict(row)
+    for key in ("claim_ref", "claimed_by", "claimed_at", "picked_at"):
+        d.pop(key)
     try:
         d["payload"] = json.loads(d.pop("payload_json"))
     except Exception:
         d["payload"] = {}
     return {"ok": True, "item": d}
+
+
+@app.post("/api/held/{held_id}/ack")
+def acknowledge_held(held_id: int, client_ref: str, authorization: str = Header(default="")):
+    user = current_user(authorization)
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute("SELECT claim_ref,claimed_by,picked_at FROM held_orders WHERE id=?",
+                        (held_id,)).fetchone()
+        if row and (row["claim_ref"] != client_ref or row["claimed_by"] != user["username"]):
+            raise HTTPException(409, "这张挂单已由其他设备取回")
+        if row and not row["picked_at"]:
+            c.execute("UPDATE held_orders SET picked_at=?,payload_json='{}' WHERE id=?",
+                      (time.time(), held_id))
+    push_event({"type": "held"})
+    return {"ok": True}
 
 
 @app.get("/api/customers")
@@ -2252,6 +2384,7 @@ async def create_purchase(req: Request, authorization: str = Header(default=""))
     user = current_user(authorization)
     require_admin(user)
     body = await req.json()
+    client_ref = str(body.get("client_ref") or "").strip()
     items = body.get("items") or []
     if not items:
         raise HTTPException(400, "items required")
@@ -2271,6 +2404,12 @@ async def create_purchase(req: Request, authorization: str = Header(default=""))
         other_p = _fee("fees_cents")  # legacy single-fee callers
     fees = delivery_p + other_p
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if client_ref:
+            existing = c.execute("SELECT id,purchase_no,total_cents FROM purchases WHERE client_ref=?",
+                                 (client_ref,)).fetchone()
+            if existing:
+                return {"ok": True, **dict(existing), "duplicate": True}
         if invoice_no and supplier_id:
             dup = c.execute(
                 "SELECT id FROM purchases WHERE supplier_id=?"
@@ -2312,6 +2451,8 @@ async def create_purchase(req: Request, authorization: str = Header(default=""))
             else:
                 by_pid[pid] = (p, qty, line_total)
         lines = []
+        if total < 0:
+            raise HTTPException(400, "采购总额不能为负")
         for p, qsum, asum in by_pid.values():
             # merged duplicate lines take the weighted-average unit cost
             # (previously the LAST line's cost was kept while the totals
@@ -2333,12 +2474,12 @@ async def create_purchase(req: Request, authorization: str = Header(default=""))
         cur = c.execute(
             "INSERT INTO purchases(supplier_id,invoice_no,fees_cents,total_cents,"
             "cashier,created_at,purchase_no,invoice_date,discount_cents,"
-            "tax_cents,delivery_fee_cents,other_fee_cents,source)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "tax_cents,delivery_fee_cents,other_fee_cents,source,client_ref)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (supplier_id, invoice_no, fees, total, user["username"], now_iso(),
              purchase_no, str(body.get("invoice_date", ""))[:10],
              discount_p, tax_p, delivery_p, other_p,
-             str(body.get("source", "manual"))[:20]),
+             str(body.get("source", "manual"))[:20], client_ref),
         )
         purchase_id = cur.lastrowid
         for p, qty, cost, line_total in lines:
@@ -2413,6 +2554,7 @@ async def reverse_purchase(purchase_id: int, req: Request,
     except Exception:
         pass
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         pur = c.execute("SELECT * FROM purchases WHERE id=?", (purchase_id,)).fetchone()
         if not pur:
             raise HTTPException(404, "purchase not found")
@@ -2456,7 +2598,7 @@ async def reverse_purchase(purchase_id: int, req: Request,
             (now_iso(), user["username"], reason, notes, purchase_id))
         went_negative = []
         for it in c.execute(
-                "SELECT * FROM purchase_items WHERE purchase_id=?", (purchase_id,)):
+                "SELECT * FROM purchase_items WHERE purchase_id=? ORDER BY id DESC", (purchase_id,)):
             p = c.execute("SELECT stock_qty, cost_cents, name FROM products"
                           " WHERE id=?", (it["product_id"],)).fetchone()
             if p:
@@ -2523,9 +2665,28 @@ def einvoice_status(authorization: str = Header(default=""),
             " COALESCE(e.status,'pending') status, e.updated_at"
             " FROM sales s LEFT JOIN einvoice_status e"
             " ON e.sale_id=s.id AND e.environment=?"
-            " ORDER BY s.id DESC LIMIT 500", (env,)).fetchall()
+            " WHERE (? <> 'production' OR s.is_training=0)"
+            " ORDER BY s.id DESC LIMIT 500", (env, env)).fetchall()
     return {"ok": True, "environment": env,
             "items": [dict(r) for r in rows]}
+
+
+def _refund_totals(c, day):
+    rows = c.execute(
+        """WITH refunded AS (
+               SELECT * FROM sales WHERE refund_recorded=1 AND substr(void_at,1,10)=?
+           ), amounts AS (
+               SELECT method, paid_cents-change_cents amount FROM refunded WHERE method<>'CREDIT'
+               UNION ALL
+               SELECT COALESCE(s.deposit_method,'CASH'),
+                      s.paid_cents-COALESCE((SELECT SUM(amount_cents) FROM credit_payments
+                                            WHERE sale_id=s.id),0)
+               FROM refunded s WHERE s.method='CREDIT'
+               UNION ALL
+               SELECT r.method,r.amount_cents FROM credit_payments r JOIN refunded s ON s.id=r.sale_id
+           )
+           SELECT method, SUM(amount) total FROM amounts GROUP BY method""", (day,))
+    return {r["method"]: r["total"] for r in rows}
 
 
 @app.get("/api/dashboard")
@@ -2560,10 +2721,11 @@ def dashboard(authorization: str = Header(default="")):
         dep_rows = c.execute(
             "SELECT COALESCE(s.deposit_method,'CASH') dm,"
             " COALESCE(SUM(s.paid_cents - COALESCE(rp.t,0)),0) dep,"
-            " COALESCE(SUM(s.total_cents - (s.paid_cents - COALESCE(rp.t,0))),0) new_credit"
+            " COALESCE(SUM(CASE WHEN s.is_void=0 THEN"
+            " s.total_cents - (s.paid_cents - COALESCE(rp.t,0)) ELSE 0 END),0) new_credit"
             " FROM sales s LEFT JOIN (SELECT sale_id,"
             " SUM(amount_cents) t FROM credit_payments GROUP BY sale_id) rp"
-            " ON rp.sale_id=s.id WHERE s.is_void=0 AND s.is_training=0"
+            " ON rp.sale_id=s.id WHERE (s.is_void=0 OR s.refund_recorded=1) AND s.is_training=0"
             " AND s.method='CREDIT' AND substr(s.created_at,1,10)=?"
             " GROUP BY dm", (day,)).fetchall()
         credit_today = 0
@@ -2585,6 +2747,14 @@ def dashboard(authorization: str = Header(default="")):
                 card += r["t"]
             elif r["method"] == "DUITNOW":
                 duitnow += r["t"]
+        receipts = {r["method"]: r["total"] for r in c.execute(
+            "SELECT method,SUM(paid_cents-change_cents) total FROM sales"
+            " WHERE refund_recorded=1 AND method<>'CREDIT' AND substr(created_at,1,10)=?"
+            " GROUP BY method", (day,))}
+        refunds = _refund_totals(c, day)
+        cash += receipts.get("CASH", 0) - refunds.get("CASH", 0)
+        card += receipts.get("CARD", 0) - refunds.get("CARD", 0)
+        duitnow += receipts.get("DUITNOW", 0) - refunds.get("DUITNOW", 0)
         credit_open = c.execute(
             "SELECT COALESCE(SUM(total_cents - paid_cents),0) t FROM sales"
             " WHERE is_void=0 AND is_training=0 AND method='CREDIT'"
@@ -2679,21 +2849,22 @@ def report_monthly(authorization: str = Header(default=""),
             " GROUP BY si.name ORDER BY total DESC LIMIT 10",
             (d_from, d_to)).fetchall()
         margin = c.execute(
-            "SELECT COALESCE(SUM(si.line_total_cents),0) covered,"
-            " COALESCE(SUM(si.line_total_cents"
-            "   - CAST(ROUND(si.qty * si.unit_cost_cents) AS INTEGER)),0)"
-            " profit FROM sale_items si JOIN sales s ON s.id=si.sale_id"
-            " WHERE s.is_void=0 AND s.is_training=0"
-            " AND si.unit_cost_cents IS NOT NULL"
-            " AND si.unit_cost_cents > 0"
-            " AND substr(s.created_at,1,10) BETWEEN ? AND ?",
-            (d_from, d_to)).fetchone()
-        adj = c.execute(
-            "SELECT COALESCE(SUM(order_discount_cents),0) od,"
-            " COALESCE(SUM(rounding_cents),0) rd FROM sales"
-            " WHERE is_void=0 AND is_training=0"
-            " AND substr(created_at,1,10) BETWEEN ? AND ?",
-            (d_from, d_to)).fetchone()
+            """WITH coverage AS (
+                   SELECT s.order_discount_cents, s.rounding_cents,
+                          SUM(si.line_total_cents) net,
+                          SUM(CASE WHEN si.unit_cost_cents IS NOT NULL THEN si.line_total_cents ELSE 0 END) covered,
+                          SUM(CASE WHEN si.unit_cost_cents IS NOT NULL
+                                   THEN ROUND(si.qty * si.unit_cost_cents) ELSE 0 END) cost
+                   FROM sales s JOIN sale_items si ON si.sale_id=s.id
+                   WHERE s.is_void=0 AND s.is_training=0
+                     AND substr(s.created_at,1,10) BETWEEN ? AND ?
+                   GROUP BY s.id
+               )
+               SELECT COALESCE(SUM(covered),0) covered,
+                      CAST(COALESCE(SUM(covered-cost -
+                          CASE WHEN net>0 THEN ROUND((order_discount_cents-rounding_cents)*1.0*covered/net)
+                               ELSE 0 END),0) AS INTEGER) profit
+               FROM coverage""", (d_from, d_to)).fetchone()
         credit = c.execute(
             "SELECT COUNT(*) n, COALESCE(SUM(total_cents),0) credit_total"
             " FROM sales WHERE is_void=0 AND is_training=0"
@@ -2724,8 +2895,7 @@ def report_monthly(authorization: str = Header(default=""),
         "by_method": [dict(r) for r in methods],
         "by_day": [days[k] for k in sorted(days)],
         "top_products": [dict(r) for r in top],
-        "margin": {"profit_cents": margin["profit"]
-                   - (adj["od"] - adj["rd"]),
+        "margin": {"profit_cents": margin["profit"],
                    "covered_cents": margin["covered"]},
         "credit": {"sales_count": credit["n"],
                    "total_cents": credit["credit_total"],
@@ -2766,13 +2936,20 @@ async def create_closing(req: Request, authorization: str = Header(default="")):
     body = await req.json()
     day = str(body.get("business_date") or today_str())
     try:
-        datetime.strptime(day, "%Y-%m-%d")
+        day = datetime.strptime(day, "%Y-%m-%d").date().isoformat()
     except ValueError:
         raise HTTPException(400, "business_date must be YYYY-MM-DD")
     counted = body.get("cash_counted_cents")
     if counted is not None:
         counted = _int_or_400(counted, "cash_counted_cents")
+        if counted < 0:
+            raise HTTPException(400, "实盘现金不能为负")
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if counted is None:
+            existing = c.execute("SELECT payload_json FROM daily_closings WHERE business_date=?", (day,)).fetchone()
+            if existing:
+                counted = json.loads(existing["payload_json"]).get("cash_counted_cents")
         methods = c.execute(
             "SELECT method, COUNT(*) n, COALESCE(SUM(total_cents),0) total"
             " FROM sales WHERE is_void=0 AND is_training=0 AND substr(created_at,1,10)=? GROUP BY method",
@@ -2783,8 +2960,10 @@ async def create_closing(req: Request, authorization: str = Header(default="")):
             " WHERE is_void=0 AND is_training=0 AND substr(created_at,1,10)=?",
             (day,),
         ).fetchone()
-        cash_sales = next(
-            (m["total"] for m in methods if m["method"] == "CASH"), 0)
+        cash_sales = c.execute(
+            "SELECT COALESCE(SUM(paid_cents-change_cents),0) FROM sales"
+            " WHERE method='CASH' AND (is_void=0 OR refund_recorded=1)"
+            " AND is_training=0 AND substr(created_at,1,10)=?", (day,)).fetchone()[0]
         # Cash actually received for today's credit sales = what was paid
         # at the till (current paid_cents minus all later repayments on
         # those sales); repayments received today are added separately
@@ -2793,7 +2972,7 @@ async def create_closing(req: Request, authorization: str = Header(default="")):
             "SELECT COALESCE(SUM(s.paid_cents - COALESCE(rp.t,0)),0) t"
             " FROM sales s LEFT JOIN (SELECT sale_id,"
             " SUM(amount_cents) t FROM credit_payments GROUP BY sale_id) rp"
-            " ON rp.sale_id=s.id WHERE s.is_void=0 AND s.is_training=0"
+            " ON rp.sale_id=s.id WHERE (s.is_void=0 OR s.refund_recorded=1) AND s.is_training=0"
             " AND s.method='CREDIT'"
             " AND COALESCE(s.deposit_method,'CASH')='CASH'"
             " AND substr(s.created_at,1,10)=?",
@@ -2805,7 +2984,9 @@ async def create_closing(req: Request, authorization: str = Header(default="")):
                 " GROUP BY method", (day,)).fetchall()}
         repayments = sum(repay_by_method.values())
         repayments_cash = repay_by_method.get("CASH", 0)
-        cash_expected = cash_sales + credit_deposits + repayments_cash
+        refunds = _refund_totals(c, day)
+        cash_refunds = refunds.get("CASH", 0)
+        cash_expected = cash_sales + credit_deposits + repayments_cash - cash_refunds
         payload = {
             "business_date": day,
             "sales_count": grand["n"],
@@ -2818,6 +2999,8 @@ async def create_closing(req: Request, authorization: str = Header(default="")):
                 "repayments": repayments_cash,
                 "repayments_by_method": repay_by_method,
                 "repayments_all": repayments,
+                "refunds_cash": cash_refunds,
+                "refunds_by_method": refunds,
             },
             "cash_counted_cents": counted,
             "cash_diff_cents": (counted - cash_expected)
@@ -2948,10 +3131,10 @@ def export_products(authorization: str = Header(default="")):
     return _csv_response(
         "products.csv",
         ["id", "name", "sku", "barcode", "category", "price_rm", "cost_rm",
-         "stock_qty", "unit", "active"],
+         "stock_qty", "unit", "active", "name_en"],
         [[r["id"], r["name"], r["sku"], r["barcode"], r["category_name"] or "",
           f"{r['price_cents']/100:.2f}", f"{r['cost_cents']/100:.2f}",
-          r["stock_qty"], r["unit"], r["is_active"]] for r in rows],
+          r["stock_qty"], r["unit"], r["is_active"], r["name_en"]] for r in rows],
     )
 
 
@@ -2986,6 +3169,7 @@ def export_backup(authorization: str = Header(default="")):
     dump = {"format": "pos2-backup-v2", "exported_at": now_iso(),
             "tables": {}}
     with db() as c:
+        c.execute("BEGIN")
         for t in tables:
             rows = c.execute(f"SELECT * FROM {t}").fetchall()
             dump["tables"][t] = [dict(r) for r in rows]
@@ -3019,31 +3203,35 @@ async def admin_restore(req: Request,
     if not pin or not verify_pin(pin, user["pin_salt"], user["pin_hash"]):
         raise HTTPException(403, "还原需要管理员本人 PIN / admin PIN required")
     backup = body.get("backup") or {}
-    tables = backup.get("tables") or {}
-    if not isinstance(tables, dict) or not tables.get("users"):
-        raise HTTPException(400, "备份无效：缺少用户表 / invalid backup")
+    tables = backup.get("tables") if isinstance(backup, dict) else None
+    if (not isinstance(tables, dict) or backup.get("format") != "pos2-backup-v2"
+            or any(not isinstance(tables.get(t), list)
+                   or any(not isinstance(row, dict) or not row for row in tables[t])
+                   for t in RESTORE_TABLES)):
+        raise HTTPException(400, "备份无效或不完整，请使用完整的 POS JSON 备份")
+    if not any(u.get("role") == "ADMIN" and u.get("is_active") and u.get("pin_salt")
+               and u.get("pin_hash") for u in tables["users"]):
+        raise HTTPException(400, "备份缺少可登录的管理员")
     snap = _snapshot_db("pre-restore")
     if not snap:
         raise HTTPException(500, "还原前自动备份失败，已取消 / snapshot failed")
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
         for t in RESTORE_TABLES:
-            rows = tables.get(t)
-            if rows is None:
-                continue
+            rows = tables[t]
             cols = [r[1] for r in c.execute(f"PRAGMA table_info({t})")]
             c.execute(f"DELETE FROM {t}")
             for row in rows:
-                if not isinstance(row, dict):
-                    continue
                 keys = [k for k in row.keys() if k in cols]
                 if not keys:
-                    continue
+                    raise HTTPException(400, f"备份表 {t} 数据无效")
                 c.execute(
                     f"INSERT INTO {t}({','.join(keys)})"
                     f" VALUES({','.join('?' * len(keys))})",
                     [row[k] for k in keys])
         c.execute("DELETE FROM sessions")
         c.execute("DELETE FROM payment_claims")
+        c.execute("UPDATE held_orders SET claim_ref='',claimed_by='',claimed_at=0 WHERE picked_at=0")
     push_event({"type": "settings"})
     push_event({"type": "catalog"})
     return {"ok": True, "backup_snapshot": os.path.basename(snap)}
@@ -3053,7 +3241,7 @@ async def admin_restore(req: Request,
 # Payment arrivals are produced by the ai_helper pipeline (PBe email ->
 # SQLite ledger). This service reads that ledger read-only, serves the
 # records page, and re-broadcasts new arrivals to every connected client
-# over one WebSocket, so all devices announce and auto-settle together.
+# over WebSocket for payment announcements at the tills.
 PAYMENTS_DB = os.environ.get(
     "POS2_PAYMENTS_DB", "/www/wwwroot/cnkh_ai_helper/payments.db")
 _ws_clients = set()
@@ -3070,7 +3258,7 @@ def _payment_row(r):
         dt = dt.replace(tzinfo=timezone.utc)
     return {
         "id": r["id"],
-        "ref_no": r["ref_no"] or "",
+        "ref_no": (r["ref_no"] or "").strip(),
         "amount_cents": r["amount_cents"],
         "time_kl": dt.astimezone(KL).strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -3099,7 +3287,7 @@ def _active_payment_claim(c, ref):
 def _bank_payment_amount(ref):
     try:
         rows = _payments_read(
-            "SELECT DISTINCT amount_cents FROM payments WHERE ref_no=? LIMIT 2", (ref,))
+            "SELECT DISTINCT amount_cents FROM payments WHERE TRIM(ref_no)=? LIMIT 2", (ref,))
     except sqlite3.Error:
         raise HTTPException(503, "无法核对银行到账，请稍后重试")
     return rows[0]["amount_cents"] if len(rows) == 1 else None
@@ -3136,14 +3324,13 @@ def list_payments(authorization: str = Header(default=""), limit: int = 300):
 
 @app.post("/api/payments/claim")
 async def claim_payment(req: Request, authorization: str = Header(default="")):
-    """First device to claim a bank ref owns its auto-settle; every other
-    device is told the ref is taken so the same arrival is never posted
-    twice from two tills. Claims with no sale after 10 minutes lapse."""
+    """Reserve a verified bank ref while the cashier posts the sale."""
     user = current_user(authorization)
     body = await req.json()
     ref = str(body.get("ref_no", "")).strip()
     if not ref:
         raise HTTPException(400, "ref_no required")
+    amount = _int_or_400(body["amount_cents"], "amount_cents") if "amount_cents" in body else None
     session_key = _claim_session(authorization)
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -3158,6 +3345,8 @@ async def claim_payment(req: Request, authorization: str = Header(default="")):
         row = _active_payment_claim(c, ref)
         if row and row["session_key"] != session_key:
             return {"ok": True, "claimed": False, "by": row["username"]}
+        if amount is not None and (amount <= 0 or _bank_payment_amount(ref) != amount):
+            raise HTTPException(409, "找不到该流水，或银行到账金额与本单不符")
         c.execute(
             "INSERT INTO payment_claims(ref_no,username,created_at,session_key)"
             " VALUES(?,?,?,?) ON CONFLICT(ref_no) DO UPDATE SET"
@@ -3218,38 +3407,57 @@ async def ws_live(ws: WebSocket, token: str = ""):
 
 async def _broadcast(evt):
     dead = []
+    delivered = 0
     for client in list(_ws_clients):
         try:
-            await client.send_json(evt)
+            await asyncio.wait_for(client.send_json(evt), timeout=3)
+            delivered += 1
         except Exception:
             dead.append(client)
     for client in dead:
         _ws_clients.discard(client)
+    return delivered
+
+
+def _save_payment_cursor(c, value):
+    c.execute("INSERT INTO pos_runtime(key,value) VALUES('payment_cursor',?)"
+              " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (value,))
+
+
+async def _poll_payments():
+    if not os.path.exists(PAYMENTS_DB):
+        return
+    with db() as c:
+        state = c.execute("SELECT value FROM pos_runtime WHERE key='payment_cursor'").fetchone()
+        if state is None:
+            highest = _payments_read("SELECT COALESCE(MAX(id),0) m FROM payments")[0]["m"]
+            _save_payment_cursor(c, highest)
+            return
+    if not _ws_clients:
+        return
+    rows = _payments_read("SELECT * FROM payments WHERE id>? ORDER BY id LIMIT 100", (state["value"],))
+    for row in rows:
+        if not await _broadcast({"type": "payment", "payment": _payment_row(row)}):
+            break
+        with db() as c:
+            updated = c.execute("UPDATE pos_runtime SET value=? WHERE key='payment_cursor' AND value=?",
+                                (row["id"], state["value"]))
+            if not updated.rowcount:
+                break
+            state = {"value": row["id"]}
 
 
 async def _poller():
-    last_id = 0
-    if os.path.exists(PAYMENTS_DB):
-        try:
-            last_id = _payments_read(
-                "SELECT COALESCE(MAX(id),0) m FROM payments")[0]["m"]
-        except Exception:
-            pass
     while True:
         try:
             while True:
                 await _broadcast(_event_queue.get_nowait())
         except queue.Empty:
             pass
-        if os.path.exists(PAYMENTS_DB):
-            try:
-                rows = _payments_read(
-                    "SELECT * FROM payments WHERE id>? ORDER BY id", (last_id,))
-                for r in rows:
-                    last_id = r["id"]
-                    await _broadcast({"type": "payment", "payment": _payment_row(r)})
-            except Exception:
-                pass
+        try:
+            await _poll_payments()
+        except (sqlite3.Error, ValueError):
+            pass
         await asyncio.sleep(1)
 
 
@@ -3322,9 +3530,25 @@ def migrate():
         for col, ddl in (
             ("void_by", "void_by TEXT NOT NULL DEFAULT ''"),
             ("void_at", "void_at TEXT NOT NULL DEFAULT ''"),
+                ("refund_recorded", "refund_recorded INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in svcols:
                 c.execute(f"ALTER TABLE sales ADD COLUMN {ddl}")
+        held_cols = [r[1] for r in c.execute("PRAGMA table_info(held_orders)")]
+        for col, ddl in (
+                ("claim_ref", "claim_ref TEXT NOT NULL DEFAULT ''"),
+                ("claimed_by", "claimed_by TEXT NOT NULL DEFAULT ''"),
+                ("claimed_at", "claimed_at REAL NOT NULL DEFAULT 0"),
+                ("picked_at", "picked_at REAL NOT NULL DEFAULT 0"),
+        ):
+            if col not in held_cols:
+                c.execute(f"ALTER TABLE held_orders ADD COLUMN {ddl}")
+        purchase_cols = [r[1] for r in c.execute("PRAGMA table_info(purchases)")]
+        if "client_ref" not in purchase_cols:
+            c.execute("ALTER TABLE purchases ADD COLUMN client_ref TEXT NOT NULL DEFAULT ''")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_purchases_client_ref"
+                  " ON purchases(client_ref) WHERE client_ref<>''")
+        c.execute("CREATE TABLE IF NOT EXISTS pos_runtime(key TEXT PRIMARY KEY,value INTEGER NOT NULL)")
         ei = c.execute(
             "SELECT sql FROM sqlite_master WHERE type='table'"
             " AND name='einvoice_status'").fetchone()
