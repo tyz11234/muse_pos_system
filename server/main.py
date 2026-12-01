@@ -1022,11 +1022,11 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
                         "duplicate": True}
         if "is_training" in body and body["is_training"] != training:
             raise HTTPException(409, "训练模式已切换，请重新核对订单")
-        bank_ref = "" if training else str(body.get("bank_ref") or "").strip()
+        bank_ref = "" if training else _bank_reference(body.get("bank_ref"))
         if bank_ref:
             dup = c.execute(
-                "SELECT id, receipt_no FROM sales WHERE TRIM(bank_ref)=?"
-                " AND is_void=0 AND is_training=0", (bank_ref,)).fetchone()
+                "SELECT id, receipt_no FROM sales WHERE UPPER(TRIM(bank_ref))=?"
+                " AND is_training=0", (bank_ref,)).fetchone()
             if dup:
                 raise HTTPException(
                     409, "该到账已入账（" + dup["receipt_no"]
@@ -1142,17 +1142,27 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
                 # clients that predate deposit-method selection paid
                 # deposits at the till in cash
                 deposit_method = "CASH"
+        duitnow_paid = paid > 0 and (method == "DUITNOW" or deposit_method == "DUITNOW")
+        if not training and duitnow_paid and not bank_ref:
+            raise HTTPException(400, "请输入本单的银行流水号")
         if bank_ref:
+            if not duitnow_paid:
+                raise HTTPException(400, "只有 DuitNow 实收可以关联银行流水")
             claim = _active_payment_claim(c, bank_ref)
-            if claim or body.get("bank_claimed"):
-                if body.get("bank_verified") is not True:
-                    raise HTTPException(409, "请更新收银页面，并由收银员核对银行流水")
-                if not claim or claim["session_key"] != _claim_session(authorization):
+            manual = body.get("bank_manual") is True
+            verified = body.get("bank_verified") is True
+            owns_claim = claim and claim["session_key"] == _claim_session(authorization)
+            if claim and not owns_claim:
+                raise HTTPException(409, "此流水正在其他设备处理")
+            if verified or body.get("bank_claimed") or (claim and not manual):
+                if not verified or not owns_claim:
                     raise HTTPException(409, "到账认领已失效，请重新核对付款")
-                due = paid if method == "CREDIT" and deposit_method == "DUITNOW" else (
-                    total if method == "DUITNOW" and paid == total else 0)
-                if due <= 0 or _bank_payment_amount(bank_ref) != due:
+                if _bank_payment_amount(bank_ref) != paid:
                     raise HTTPException(409, "到账金额与本单应收不一致，请核对付款")
+            elif manual:
+                known = _bank_payment_amount(bank_ref, allow_unavailable=True)
+                if known is not None and known != paid:
+                    raise HTTPException(409, "银行已同步，实际到账金额与本单不符")
         if not training:
             prow = c.execute(
                 "SELECT value FROM settings WHERE key='stock_policy'"
@@ -1208,7 +1218,7 @@ async def create_sale(req: Request, authorization: str = Header(default="")):
                     (p["id"], -qty, new_qty, "sale", receipt_no, now_iso()),
                 )
         if bank_ref:
-            c.execute("DELETE FROM payment_claims WHERE ref_no=?", (bank_ref,))
+            c.execute("DELETE FROM payment_claims WHERE UPPER(TRIM(ref_no))=?", (bank_ref,))
         if total_discount > 0:
             # the discount audit trail is written by the server from the
             # posted sale itself, so it cannot be skipped or forged by a
@@ -1617,6 +1627,10 @@ async def admin_wipe(req: Request, authorization: str = Header(default="")):
         if "einvoices" in cats:
             c.execute("DELETE FROM einvoice_status")
         if "stock_zero" in cats:
+            c.execute(
+                "INSERT INTO stock_moves(product_id,delta,qty_after,reason,ref,created_at)"
+                " SELECT id,-stock_qty,0,'stock_zero',?,? FROM products WHERE stock_qty<>0",
+                (user["username"], now_iso()))
             c.execute("UPDATE products SET stock_qty=0")
     push_event({"type": "sale"})
     push_event({"type": "settings"})
@@ -2071,6 +2085,7 @@ def list_held(authorization: str = Header(default="")):
         d.pop("claim_ref")
         d.pop("claimed_by")
         d.pop("picked_at")
+        d.pop("client_ref")
         try:
             d["payload"] = json.loads(d.pop("payload_json"))
         except Exception:
@@ -2088,6 +2103,7 @@ def list_held(authorization: str = Header(default="")):
 async def create_held(req: Request, authorization: str = Header(default="")):
     user = current_user(authorization)
     body = await req.json()
+    client_ref = str(body.get("client_ref") or "").strip()
     payload = body.get("payload") or {}
     if not payload.get("items"):
         raise HTTPException(400, "empty cart")
@@ -2117,11 +2133,18 @@ async def create_held(req: Request, authorization: str = Header(default="")):
     payload = {"items": clean_items,
                "discount_cents": max(0, order_disc)}
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if client_ref:
+            existing = c.execute(
+                "SELECT id,hold_no FROM held_orders WHERE cashier=? AND client_ref=?",
+                (user["username"], client_ref)).fetchone()
+            if existing:
+                return {"ok": True, **dict(existing), "duplicate": True}
         hold_no = f"H-{_next_seq(c, 'held:H-', 'held_orders', 'hold_no', 'H-'):04d}"
         cur = c.execute(
-            "INSERT INTO held_orders(hold_no,cashier,payload_json,created_at)"
-            " VALUES(?,?,?,?)",
-            (hold_no, user["username"], json.dumps(payload), now_iso()),
+            "INSERT INTO held_orders(hold_no,cashier,payload_json,created_at,client_ref)"
+            " VALUES(?,?,?,?,?)",
+            (hold_no, user["username"], json.dumps(payload), now_iso(), client_ref),
         )
         hid = cur.lastrowid
     push_event({"type": "held"})
@@ -2162,7 +2185,7 @@ def consume_held(held_id: int, authorization: str = Header(default=""), client_r
                       (user["username"], time.time(), held_id))
     push_event({"type": "held"})
     d = dict(row)
-    for key in ("claim_ref", "claimed_by", "claimed_at", "picked_at"):
+    for key in ("claim_ref", "claimed_by", "claimed_at", "picked_at", "client_ref"):
         d.pop(key)
     try:
         d["payload"] = json.loads(d.pop("payload_json"))
@@ -2577,20 +2600,22 @@ async def reverse_purchase(purchase_id: int, req: Request,
                 move_ref = pur["invoice_no"] or f"PUR{purchase_id}"
                 last_move = c.execute(
                     "SELECT MAX(id) m FROM stock_moves WHERE product_id=?"
-                    " AND ref=?", (it["product_id"], move_ref)).fetchone()
-            if last_move and last_move["m"] is not None:
-                later = c.execute(
-                    "SELECT COUNT(*) n FROM stock_moves WHERE product_id=?"
-                    " AND id>? AND reason<>'purchase_reverse'",
-                    (it["product_id"], last_move["m"])).fetchone()["n"]
-                if later:
-                    pname = c.execute(
-                        "SELECT name FROM products WHERE id=?",
-                        (it["product_id"],)).fetchone()
-                    raise HTTPException(
-                        400, "商品「" + (pname["name"] if pname else "?") +
-                        "」在此采购后已有库存变动，不能直接撤销，"
-                        "请使用库存调整或人工处理")
+                    " AND reason='purchase' AND purchase_id IS NULL AND ref=?",
+                    (it["product_id"], move_ref)).fetchone()
+            if not last_move or last_move["m"] is None:
+                raise HTTPException(409, "缺少原采购的库存流水，无法安全撤销")
+            later = c.execute(
+                "SELECT COUNT(*) n FROM stock_moves WHERE product_id=?"
+                " AND id>? AND reason<>'purchase_reverse'",
+                (it["product_id"], last_move["m"])).fetchone()["n"]
+            if later:
+                pname = c.execute(
+                    "SELECT name FROM products WHERE id=?",
+                    (it["product_id"],)).fetchone()
+                raise HTTPException(
+                    400, "商品「" + (pname["name"] if pname else "?") +
+                    "」在此采购后已有库存变动，不能直接撤销，"
+                    "请使用库存调整或人工处理")
         c.execute(
             "UPDATE purchases SET is_reversed=1, reversed_at=?,"
             " reversed_by=?, reversal_reason=?, reversal_notes=?"
@@ -3100,7 +3125,9 @@ def export_sales(authorization: str = Header(default=""),
     d_to = date_to or "9999-12-31"
     with db() as c:
         rows = c.execute(
-            "SELECT s.*, cu.name customer_name FROM sales s"
+            "SELECT s.*, cu.name customer_name, COALESCE(("
+            " SELECT SUM(r.amount_cents) FROM credit_payments r WHERE r.sale_id=s.id"
+            " ),0) repaid_cents FROM sales s"
             " LEFT JOIN customers cu ON cu.id=s.customer_id"
             " WHERE substr(s.created_at,1,10) BETWEEN ? AND ? ORDER BY s.id",
             (d_from, d_to),
@@ -3109,13 +3136,13 @@ def export_sales(authorization: str = Header(default=""),
         "sales.csv",
         ["receipt_no", "datetime", "cashier", "customer", "method",
          "subtotal_rm", "discount_rm", "total_rm", "paid_rm", "change_rm",
-         "bank_ref", "void", "training"],
+         "bank_ref", "void", "training", "repaid_to_date_rm", "paid_to_date_rm"],
         [[r["receipt_no"], r["created_at"], r["cashier"],
           r["customer_name"] or "", r["method"],
           f"{r['subtotal_cents']/100:.2f}", f"{r['discount_cents']/100:.2f}",
-          f"{r['total_cents']/100:.2f}", f"{r['paid_cents']/100:.2f}",
+          f"{r['total_cents']/100:.2f}", f"{(r['paid_cents'] - r['repaid_cents'])/100:.2f}",
           f"{r['change_cents']/100:.2f}", r["bank_ref"], r["is_void"],
-          r["is_training"]]
+          r["is_training"], f"{r['repaid_cents']/100:.2f}", f"{r['paid_cents']/100:.2f}"]
          for r in rows],
     )
 
@@ -3148,7 +3175,7 @@ def export_payments(authorization: str = Header(default="")):
     return _csv_response(
         "payments.csv",
         ["time_kl", "ref_no", "amount_rm"],
-        [[_payment_row(r)["time_kl"], r["ref_no"] or "",
+        [[_payment_row(r)["time_kl"] or "", r["ref_no"] or "",
           f"{r['amount_cents']/100:.2f}"] for r in rows],
     )
 
@@ -3253,14 +3280,18 @@ def push_event(evt):
 
 
 def _payment_row(r):
-    dt = datetime.fromisoformat(r["recorded_at"])
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(r["recorded_at"])
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_time = dt.astimezone(KL).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OverflowError):
+        local_time = None
     return {
         "id": r["id"],
         "ref_no": (r["ref_no"] or "").strip(),
         "amount_cents": r["amount_cents"],
-        "time_kl": dt.astimezone(KL).strftime("%Y-%m-%d %H:%M:%S"),
+        "time_kl": local_time,
     }
 
 
@@ -3277,19 +3308,28 @@ def _claim_session(authorization):
     return hashlib.sha256(authorization[7:].encode()).hexdigest()
 
 
+def _bank_reference(value):
+    return str(value or "").strip().upper()
+
+
 def _active_payment_claim(c, ref):
     cutoff = (datetime.now(KL) - timedelta(minutes=10)).isoformat(timespec="seconds")
     return c.execute(
         "SELECT username, session_key FROM payment_claims"
-        " WHERE ref_no=? AND created_at>?", (ref, cutoff)).fetchone()
+        " WHERE UPPER(TRIM(ref_no))=? AND created_at>?"
+        " ORDER BY created_at DESC LIMIT 1", (ref, cutoff)).fetchone()
 
 
-def _bank_payment_amount(ref):
+def _bank_payment_amount(ref, *, allow_unavailable=False):
     try:
         rows = _payments_read(
-            "SELECT DISTINCT amount_cents FROM payments WHERE TRIM(ref_no)=? LIMIT 2", (ref,))
+            "SELECT DISTINCT amount_cents FROM payments WHERE UPPER(TRIM(ref_no))=? LIMIT 2", (ref,))
     except sqlite3.Error:
+        if allow_unavailable:
+            return None
         raise HTTPException(503, "无法核对银行到账，请稍后重试")
+    if len(rows) > 1:
+        raise HTTPException(409, "银行账本中此流水号对应多个金额，请核对")
     return rows[0]["amount_cents"] if len(rows) == 1 else None
 
 
@@ -3327,7 +3367,7 @@ async def claim_payment(req: Request, authorization: str = Header(default="")):
     """Reserve a verified bank ref while the cashier posts the sale."""
     user = current_user(authorization)
     body = await req.json()
-    ref = str(body.get("ref_no", "")).strip()
+    ref = _bank_reference(body.get("ref_no"))
     if not ref:
         raise HTTPException(400, "ref_no required")
     amount = _int_or_400(body["amount_cents"], "amount_cents") if "amount_cents" in body else None
@@ -3338,7 +3378,7 @@ async def claim_payment(req: Request, authorization: str = Header(default="")):
         if mode and mode["value"] == "1":
             return {"ok": True, "claimed": False, "by": "training"}
         sold = c.execute(
-            "SELECT id FROM sales WHERE TRIM(bank_ref)=?"
+            "SELECT id FROM sales WHERE UPPER(TRIM(bank_ref))=?"
             " AND is_training=0", (ref,)).fetchone()
         if sold:
             return {"ok": True, "claimed": False, "by": "posted"}
@@ -3347,6 +3387,7 @@ async def claim_payment(req: Request, authorization: str = Header(default="")):
             return {"ok": True, "claimed": False, "by": row["username"]}
         if amount is not None and (amount <= 0 or _bank_payment_amount(ref) != amount):
             raise HTTPException(409, "找不到该流水，或银行到账金额与本单不符")
+        c.execute("DELETE FROM payment_claims WHERE UPPER(TRIM(ref_no))=? AND ref_no<>?", (ref, ref))
         c.execute(
             "INSERT INTO payment_claims(ref_no,username,created_at,session_key)"
             " VALUES(?,?,?,?) ON CONFLICT(ref_no) DO UPDATE SET"
@@ -3362,12 +3403,12 @@ async def release_payment(req: Request,
     """Give up a claim without posting (cashier said 'not this sale')."""
     current_user(authorization)
     body = await req.json()
-    ref = str(body.get("ref_no", "")).strip()
+    ref = _bank_reference(body.get("ref_no"))
     if not ref:
         raise HTTPException(400, "ref_no required")
     with db() as c:
         c.execute(
-            "DELETE FROM payment_claims WHERE ref_no=? AND session_key=?",
+            "DELETE FROM payment_claims WHERE UPPER(TRIM(ref_no))=? AND session_key=?",
             (ref, _claim_session(authorization)))
     return {"ok": True}
 
@@ -3540,9 +3581,12 @@ def migrate():
                 ("claimed_by", "claimed_by TEXT NOT NULL DEFAULT ''"),
                 ("claimed_at", "claimed_at REAL NOT NULL DEFAULT 0"),
                 ("picked_at", "picked_at REAL NOT NULL DEFAULT 0"),
+                ("client_ref", "client_ref TEXT NOT NULL DEFAULT ''"),
         ):
             if col not in held_cols:
                 c.execute(f"ALTER TABLE held_orders ADD COLUMN {ddl}")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_held_creation_request"
+                  " ON held_orders(cashier,client_ref) WHERE client_ref<>''")
         purchase_cols = [r[1] for r in c.execute("PRAGMA table_info(purchases)")]
         if "client_ref" not in purchase_cols:
             c.execute("ALTER TABLE purchases ADD COLUMN client_ref TEXT NOT NULL DEFAULT ''")
