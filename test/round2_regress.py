@@ -1,5 +1,7 @@
 """Run with the server dependencies installed: python test/round2_regress.py."""
 import asyncio
+import csv
+import io
 import os
 import sqlite3
 import sys
@@ -208,6 +210,83 @@ class PosRoundTwo(unittest.TestCase):
             self.assertFalse(any(x["id"] == sale for x in listed["items"]))
         finally:
             self.post("/api/settings", settings={"training_mode": "0"})
+
+    def test_14_manual_payment_blocks_duplicate_after_bank_sync(self):
+        product = self.product("Manual payment")
+        body = dict(items=[{"product_id": product, "qty": 1}], method="DUITNOW", paid_cents=1000)
+        self.request("POST", "/api/sales", dict(body, bank_manual=True), status=400)
+        sale = self.post("/api/sales", **body, bank_ref="manual-sync-14",
+                         bank_manual=True, client_ref="manual-14")
+        self.assertEqual(self.request("GET", f"/api/sales/{sale['id']}")["sale"]["bank_ref"],
+                         "MANUAL-SYNC-14")
+        self.create_ledger()
+        self.write_payment("manual-sync-14")
+        self.assertFalse(self.post("/api/payments/claim", ref_no=" MANUAL-SYNC-14 ",
+                                   amount_cents=1000)["claimed"])
+        self.request("POST", "/api/sales", dict(body, bank_ref="Manual-sync-14"), status=409)
+        self.assertEqual(self.find_product(product)["stock_qty"], 9)
+
+    def test_15_invalid_bank_date_does_not_block_queue_or_export(self):
+        self.create_ledger()
+        asyncio.run(self.main._poll_payments())
+        with sqlite3.connect(self.main.PAYMENTS_DB) as ledger:
+            ledger.executemany(
+                "INSERT INTO payments(ref_no,amount_cents,recorded_at) VALUES(?,?,?)",
+                [("date-invalid-15", 1000, "unknown"),
+                 ("date-valid-15", 1200, "2025-02-10T04:00:00+00:00")])
+        events = []
+
+        class Listener:
+            async def send_json(self, event):
+                events.append(event["payment"])
+
+        peer = Listener()
+        self.main._ws_clients.add(peer)
+        try:
+            asyncio.run(self.main._poll_payments())
+            asyncio.run(self.main._poll_payments())
+        finally:
+            self.main._ws_clients.discard(peer)
+        self.assertEqual([e["ref_no"] for e in events[-2:]], ["date-invalid-15", "date-valid-15"])
+        self.assertIsNone(events[-2]["time_kl"])
+        self.assertEqual(events[-1]["time_kl"], "2025-02-10 12:00:00")
+        self.assertTrue(self.request("GET", "/api/payments")["ok"])
+        response = self.client.get("/api/export/payments.csv", headers=self.admin)
+        response.raise_for_status()
+        rows = list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
+        invalid = next(r for r in rows if r["ref_no"] == "date-invalid-15")
+        self.assertEqual(invalid["time_kl"], "")
+
+    def test_16_held_create_retry_returns_original_order(self):
+        product = self.product("Hold once")
+        payload = {"items": [{"product_id": product, "qty": 1}]}
+        first = self.post("/api/held", payload=payload, client_ref="hold-create-16")
+        retry = self.post("/api/held", payload=payload, client_ref="hold-create-16")
+        self.assertEqual(first["id"], retry["id"])
+        self.assertTrue(retry["duplicate"])
+
+    def test_17_sales_csv_original_and_cumulative_paid(self):
+        from unittest.mock import patch
+        product = self.product("Credit export")
+        customer = self.post("/api/customers", name="Export test")["id"]
+        with patch.object(self.main, "now_iso", return_value="2025-03-10T12:00:00+08:00"):
+            sale = self.post("/api/sales", items=[{"product_id": product, "qty": 1}],
+                             customer_id=customer, method="CREDIT", paid_cents=200)["id"]
+        with patch.object(self.main, "now_iso", return_value="2025-03-11T12:00:00+08:00"):
+            self.post(f"/api/credit/{sale}/repay", amount_cents=300, method="CASH")
+        response = self.client.get("/api/export/sales.csv", headers=self.admin,
+                                   params={"date_from": "2025-03-10", "date_to": "2025-03-10"})
+        response.raise_for_status()
+        row, = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")))
+        self.assertEqual((row["paid_rm"], row["repaid_to_date_rm"], row["paid_to_date_rm"]),
+                         ("2.00", "3.00", "5.00"))
+
+    def test_18_stock_zero_blocks_old_purchase_reversal(self):
+        product = self.product("Stock zero test", stock=0)
+        purchase = self.post("/api/purchases", items=[dict(product_id=product, qty=3, cost_cents=100)])
+        self.post("/api/admin/wipe", categories=["stock_zero"], pin="928431")
+        self.request("POST", f"/api/purchases/{purchase['id']}/reverse", {}, status=400)
+        self.assertEqual(self.find_product(product)["stock_qty"], 0)
 
     def create_ledger(self):
         with sqlite3.connect(self.main.PAYMENTS_DB) as ledger:
